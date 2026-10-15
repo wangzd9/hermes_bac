@@ -106,6 +106,11 @@ def _install_plugin_debug_handler(force: bool = False) -> None:
 _install_plugin_debug_handler()
 
 VALID_HOOKS: Set[str] = {
+    # Return {runtime: {model, provider, base_url, api_mode, api_key, ...}} or
+    # {error: message} before a physical model request is built. None keeps its route.
+    "resolve_model_route",
+    # Authorized busy-session controls may return {action: skip} before FIFO/steer.
+    "pre_gateway_busy_dispatch",
     "pre_tool_call", "post_tool_call", "transform_terminal_output", "transform_tool_result",
     # transform_llm_output: return a replacement string (first non-None wins) or None.
     "transform_llm_output", "pre_llm_call", "post_llm_call",

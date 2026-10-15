@@ -1210,6 +1210,12 @@ With heavy delegation (e.g. orchestrator roles × 5 leaves × nested depth), `su
 
 ### `pre_gateway_dispatch`
 
+For control messages that must work while a session is busy, Python plugins can also
+register `pre_gateway_busy_dispatch(event, gateway, **kwargs)`. It runs after native
+user authorization and bot admission, before queueing/steering. Return
+`{"action": "skip"}` after handling the control; return `None` to keep native behavior.
+Plugins should limit this interception to exact controls and their owned conversations.
+
 Fires **once per incoming `MessageEvent`** in the gateway, after the internal-event guard but **before** auth/pairing and agent dispatch. This is the interception point for gateway-level message-flow policies (listen-only windows, human handover, per-chat routing, etc.) that don't fit cleanly into any single platform adapter.
 
 **Callback signature:**

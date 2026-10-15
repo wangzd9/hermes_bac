@@ -1028,6 +1028,8 @@ Each hook is documented in full on the **[Event Hooks reference](../../user-guid
 | [`pre_llm_call`](../../user-guide/features/hooks.md#pre_llm_call) | Once per turn, before the tool-calling loop | `session_id: str, user_message: str, conversation_history: list, is_first_turn: bool, model: str, platform: str` | [context injection](#pre_llm_call-context-injection) |
 | [`post_llm_call`](../../user-guide/features/hooks.md#post_llm_call) | Once per turn, after the tool-calling loop (successful turns only) | `session_id: str, user_message: str, assistant_response: str, conversation_history: list, model: str, platform: str` | ignored |
 | `pre_api_request` | Before each raw provider API request (several per turn when the model calls tools) | `session_id: str, model: str, provider: str, base_url: str, api_mode: str, api_call_count: int, message_count: int, tool_count: int, approx_input_tokens: int, max_tokens: int, request: dict` | ignored |
+| `resolve_model_route` | Before constructing each physical main-model request, including retries | `session_id, platform, model, provider, base_url, api_mode` | `None`, `{"runtime": {...}}`, `{"error": "..."}`, or `{"action": "block", "message": "..."}`; policy failures block the original request |
+| `pre_gateway_busy_dispatch` | After native user/bot admission, before busy queueing or steering | `event, gateway` | `{"action": "skip"}` handles a control message immediately; otherwise native busy processing continues |
 | `post_api_request` | After each raw provider API request returns | `pre_api_request` fields plus `api_duration: float, finish_reason: str, response_model: str \| None, usage: dict, response: dict, assistant_content_chars: int, assistant_tool_call_count: int` | ignored |
 | `api_request_error` | A provider API call raised | correlation fields plus `status_code: int \| None, retry_count: int \| None, max_retries: int \| None, retryable: bool \| None, reason: str \| None, error: dict, request: dict` | ignored |
 | `pre_auxiliary_call` | Before each provider attempt of an auxiliary LLM call (titling, compression, MoA, vision, approval, ...); not a `pre_api_request` | `aux_task: str` plus the `pre_api_request` fields (`session_id`/`task_id`/`turn_id` are the parent turn's or empty, `api_request_id: str`, `retry_count: int`, `streaming: bool`, `request: dict`) | ignored |
@@ -1041,7 +1043,9 @@ Each hook is documented in full on the **[Event Hooks reference](../../user-guid
 | `kanban_task_completed` | A kanban task completes (worker process) | `task_id, board, assignee, run_id, profile_name, summary: str \| None` | ignored |
 | `kanban_task_blocked` | A kanban task is blocked (worker process) | `task_id, board, assignee, run_id, profile_name, reason: str \| None` | ignored |
 
-Most hooks are fire-and-forget observers — their return values are ignored. The exceptions are `pre_llm_call`, which can inject context into the conversation, and `pre_tool_call`, which can return a block/approve directive.
+Most hooks are fire-and-forget observers. Behavior-changing hooks include context injection, tool policies, model routing, and gateway dispatch controls.
+
+`resolve_model_route` is a policy hook, separate from the observer-only API hooks. A runtime must contain `model`, `provider`, `base_url`, `api_mode`, and `api_key`; it may include `capabilities` and `request_overrides`. Any veto wins; otherwise the first route wins. The agent uses native `switch_model`, retains the frozen system prompt and executed tool results, replaces request overrides, and clears stale provider fallbacks. Return an empty `request_overrides` mapping when leaving a route with custom parameters. Credentials are internal return values and must never be logged. Callback errors and bounded timeouts fail closed. Without a routing policy there is no behavior change. Auxiliary LLM calls are outside this hook.
 
 All callbacks should accept `**kwargs` for forward compatibility. If a hook callback crashes, it's logged and skipped. Other hooks and the agent continue normally.
 
@@ -1051,7 +1055,7 @@ The **API request hooks** are observers for the raw provider request, one level 
 
 ### `pre_llm_call` context injection
 
-This is the only hook whose return value matters. When a `pre_llm_call` callback returns a dict with a `"context"` key (or a plain string), Hermes injects that text into the **current turn's user message**. This is the mechanism for memory plugins, RAG integrations, guardrails, and any plugin that needs to provide the model with additional context.
+This hook contributes context through its return value. When a `pre_llm_call` callback returns a dict with a `"context"` key (or a plain string), Hermes injects that text into the **current turn's user message**. This is the mechanism for memory plugins, RAG integrations, guardrails, and any plugin that needs to provide the model with additional context.
 
 #### Return format
 

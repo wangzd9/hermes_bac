@@ -791,6 +791,10 @@ class GatewayBusySessionMixin:
             return True
         event._bot_loop_admitted = True
 
+        from gateway.plugin_busy_control import handle_plugin_busy_control
+        if await handle_plugin_busy_control(self, event):
+            return True
+
         effective_mode = self._effective_busy_input_mode(event.source)
         if self._draining:  # gateway restarting/stopping
             await self._send_busy_drain_notice(event, session_key, effective_mode)

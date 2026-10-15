@@ -100,6 +100,9 @@ def build_api_request(
     from agent.conversation_loop import (
         _moa_client_consumes_prepared_request, _redecorate_prompt_cache_for_provider,
     )
+    from agent.request_routing import apply_model_route
+
+    apply_model_route(agent)
 
     agent._reset_stream_delivery_tracking()
     # Per-attempt first-chunk timestamp so a stale value never leaks into post_api_request.
