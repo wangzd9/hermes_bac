@@ -97,6 +97,10 @@ def unclaimed_pending_slot(job, now):
         return None
     if _job_running_in_this_process(str(job.get("id", ""))):
         return None
+    # A pending stamp can coexist with an older restart-safe worker's live
+    # fire claim. Restoring it cannot win the CAS and creates a failure per tick.
+    if _claim_is_live(job.get('fire_claim'), now, FIRE_CLAIM_TTL_SECONDS):
+        return None
     if pending.get("by") != _machine_id() and _claim_is_live(pending, now, FIRE_CLAIM_TTL_SECONDS):
         return None
     return slot

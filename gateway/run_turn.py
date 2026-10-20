@@ -3804,6 +3804,18 @@ class GatewayTurnMixin:
                     session_key or "?",
                 )
                 return result
+            if not getattr(pending_event, "internal", False):
+                if not self._is_user_authorized_for_source(next_source):
+                    logger.warning("Dropping queued message after native authorization changed")
+                    return result
+                # A FIFO follow-up bypasses _hm_admit_event. Run native ingress
+                # here before preprocessing and recursive turn capture so the
+                # queued event gets its own primary-input receipt and policy.
+                # Do not rerun session admission/history-reset machinery.
+                pending_event = await self._hm_pre_gateway_dispatch_hook(pending_event, next_source)
+                if pending_event is None:
+                    return result
+                next_source = getattr(pending_event, "source", None) or next_source
             # Resolve the follow-up's session key BEFORE preparing the inbound text: native image
             # paths are buffered under the key given and consumed under next_session_key.
             try:
@@ -3863,16 +3875,29 @@ class GatewayTurnMixin:
         try:
             await self._refresh_agent_cache_message_count(session_key, session_id)
 
-            followup_result = await self._run_agent(
-                message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
-                source=next_source, session_id=session_id, session_key=next_session_key,
-                run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
-                event_message_id=next_message_id, inbound_message_id=next_inbound_id,
-                channel_prompt=next_channel_prompt, message_type=next_message_type,
-                persist_user_message=next_persist_message,
-                persist_user_display_kind=next_display_kind,
-                persist_user_display_metadata=diagnostic_metadata(pending_event) or None,
-            )
+            async def run_followup_turn():
+                # The outer handler's source/message ContextVars still name the
+                # opening message. Bind the queued source in an isolated task;
+                # its cleanup must not clear the outer handler's context.
+                from gateway.session import SessionContext
+                context = SessionContext(source=next_source, connected_platforms=[], home_channels={},
+                                         session_key=next_session_key)
+                tokens = self._set_session_env(context)
+                try:
+                    return await self._run_agent(
+                        message=next_message, context_prompt=turn_ctx.context_prompt, history=updated_history,
+                        source=next_source, session_id=session_id, session_key=next_session_key,
+                        run_generation=run_generation, _interrupt_depth=_interrupt_depth + 1,
+                        event_message_id=next_message_id, inbound_message_id=next_inbound_id,
+                        channel_prompt=next_channel_prompt, message_type=next_message_type,
+                        persist_user_message=next_persist_message,
+                        persist_user_display_kind=next_display_kind,
+                        persist_user_display_metadata=diagnostic_metadata(pending_event) or None,
+                    )
+                finally:
+                    self._clear_session_env(tokens)
+
+            followup_result = await asyncio.create_task(run_followup_turn())
         except asyncio.CancelledError:
             await _run_followup_processing_hook(
                 _hook_adapter, pending_event, "on_processing_complete", _followup_cancel_outcome(_hook_adapter))

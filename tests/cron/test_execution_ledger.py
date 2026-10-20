@@ -532,3 +532,16 @@ def test_job_listing_exposes_latest_execution(monkeypatch, tmp_path):
     listed = jobs.list_jobs(include_disabled=True)
     assert listed[0]["latest_execution"]["id"] == record["id"]
     assert listed[0]["latest_execution"]["status"] == "running"
+
+
+def test_retired_execution_keeps_exact_native_identity_without_asserting_process_death(monkeypatch, tmp_path):
+    executions = _point_ledger(monkeypatch, tmp_path)
+    monkeypatch.setattr(executions, 'MAX_TERMINAL_EXECUTIONS', 0)
+    original = executions.create_execution('retention-proof',source='builtin')
+    executions.mark_execution_running(original['id'])
+    completed = executions.finish_execution(original['id'],success=True)
+    assert executions.get_execution(original['id']) is None
+    with sqlite3.connect(executions.EXECUTIONS_FILE) as db:
+        saved = db.execute('SELECT execution_json FROM execution_history WHERE id=?',(original['id'],)).fetchone()
+    assert json.loads(saved[0]) == completed
+    assert completed['pid'] == os.getpid()  # still alive; terminal is not a closure proof

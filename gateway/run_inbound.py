@@ -72,8 +72,16 @@ class GatewayInboundMixin:
         ``allow``/None → normal dispatch. Runs BEFORE auth so plugins can handle unauthorized senders."""
         try:
             from hermes_cli.lifecycle import ainvoke_hook as _ainvoke_hook
+            from gateway.native_turn_input import bind_native_primary_input
+            _primary_input = bind_native_primary_input(event)
+            # An admitted event can discover a busy turn after this hook ran.
+            # Its FIFO continuation must rebind the native receipt without
+            # repeating plugin side effects or adding the role wrapper twice.
+            if getattr(event, "_gateway_dispatch_prepared", False):
+                return event
             _hook_results = await _ainvoke_hook(
                 "pre_gateway_dispatch", event=event, gateway=self,
+                native_primary_input=_primary_input,
                 # getattr: bare-runner tests build GatewayRunner via object.__new__ without __init__.
                 session_store=getattr(self, "session_store", None),
             )
@@ -95,10 +103,16 @@ class GatewayInboundMixin:
             if _action == "rewrite":
                 _new_text = _result.get("text")
                 if isinstance(_new_text, str):
+                    # Preserve the adapter's authored-text receipt across a
+                    # textual rewrite. It still names the original text and
+                    # exact source, never the replacement prompt or metadata.
+                    _receipt = getattr(event, "_native_primary_input", None)
                     event = dataclasses.replace(event, text=_new_text)
+                    event._native_primary_input = _receipt
                 break
             if _action == "allow":
                 break
+        event._gateway_dispatch_prepared = True
         return event
 
     async def _hm_offer_pairing_code(self, source: SessionSource) -> None:
@@ -681,6 +695,13 @@ class GatewayInboundMixin:
         _handled, _result = await self._hm_busy_slash_or_photo(event, source, _quick_key)
         if _handled:
             return _result
+
+        # This race/priority path has already passed normal native admission,
+        # but may discover a live turn after the adapter's early busy check.
+        # Preserve the same independent-turn policy on both ingress paths.
+        from gateway.plugin_busy_control import handle_plugin_busy_control
+        if await handle_plugin_busy_control(self, event, session_key=_quick_key):
+            return None
 
         effective_busy_input_mode = self._effective_busy_input_mode(source)
         if self._hm_busy_telegram_grace_queue(event, source, _quick_key, effective_busy_input_mode):

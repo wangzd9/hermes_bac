@@ -313,7 +313,8 @@ def recover_abandoned() -> int:
 
 
 def drain(
-    send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20
+    send: Callable[[dict, str, bool], Optional[str]], *, limit: int = 20,
+    on_terminal: Optional[Callable[[dict, Optional[str]], None]] = None,
 ) -> int:
     """Deliver pending rows through *send*, terminalizing every claimed row."""
     recover_abandoned()
@@ -331,8 +332,15 @@ def drain(
                 )
             except BaseException as exc:
                 error = f"{type(exc).__name__}: {exc}"
-            _finish(row["execution_id"], error=error,
-                    suppressed=bool(row["job"].get("_notification_all_targets_suppressed")))
+            finished = _finish(row["execution_id"], error=error,
+                               suppressed=bool(row["job"].get("_notification_all_targets_suppressed")))
+            if finished and on_terminal is not None:
+                try:
+                    on_terminal(row, error)
+                except Exception:
+                    # The original send has already finished and is never
+                    # retried because an informational receipt hook failed.
+                    logger.warning("Cron queued delivery terminal hook failed", exc_info=True)
         finally:
             with _lock:
                 _ACTIVE_DELIVERIES.discard(row["execution_id"])

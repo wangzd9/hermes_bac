@@ -70,6 +70,8 @@ def _fire_post_api_request_hook(
                 task_id=effective_task_id,
                 turn_id=turn_id,
                 api_request_id=api_request_id,
+                physical_attempt_id=getattr(agent, '_current_api_physical_attempt_id', ''),
+                attempt_started_at=getattr(agent, '_current_api_attempt_started_at', api_start_time),
                 session_id=agent.session_id or "",
                 platform=agent.platform or "",
                 model=agent.model,

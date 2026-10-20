@@ -8,6 +8,7 @@ to match the claim-time fingerprint is not proof of death. Terminal states are i
 from __future__ import annotations
 
 import math
+import json
 import os
 import sqlite3
 import threading
@@ -28,7 +29,7 @@ from cron.constants import CLAIM_TTL_INACTIVITY_HEADROOM
 EXECUTIONS_FILE: Optional[Path] = None
 MAX_TERMINAL_EXECUTIONS = 1000
 HANDOFF_ADOPTION_GRACE_SECONDS = 30.0
-# Floor for the live-owner stale-claim bound (#115692); see _live_owner_stale_after_seconds.
+# Floor for a live-owner age warning; never evidence that the owner has stopped.
 LIVE_OWNER_STALE_CLAIM_FLOOR_SECONDS = 7200.0
 _TERMINAL_STATES = ("completed", "failed", "unknown")
 _lock = threading.RLock()
@@ -51,6 +52,8 @@ def _connect() -> sqlite3.Connection:
 
 def _initialize_schema(conn: sqlite3.Connection) -> None:
     from hermes_cli.sqlite_util import add_column_if_missing
+    conn.execute('CREATE TABLE IF NOT EXISTS execution_history '
+                 '(id TEXT PRIMARY KEY, execution_json TEXT NOT NULL, retired_at TEXT NOT NULL)')
 
     conn.execute(
         """CREATE TABLE IF NOT EXISTS executions (
@@ -85,6 +88,7 @@ def _initialize_schema(conn: sqlite3.Connection) -> None:
         "CREATE INDEX IF NOT EXISTS idx_executions_status_claimed "
         "ON executions(status, claimed_at DESC, id DESC)"
     )
+    add_column_if_missing(conn, "executions", "writer_scope", "writer_scope TEXT")
     add_column_if_missing(conn, "executions", "delivery_outcome", "delivery_outcome TEXT")
     add_column_if_missing(conn, "executions", "scheduled_instant", "scheduled_instant TEXT")
     conn.execute(
@@ -134,23 +138,21 @@ def _owner_is_live(pid: int, started_at: Optional[int]) -> bool:
     except Exception:
         return True  # fail safe: inability to prove death must not rewrite state
     if started_at is None:
-        return pid == os.getpid()
+        return True  # a live PID without a fingerprint is unverified, not proven gone
     current = _process_start_time(pid)
     if current is None:
         return True  # cannot compare -> cannot prove death; a misread must not rewrite state
-    # Drifted same-host readings (#117505) are not proof of death; a live misread is still
-    # bounded by the stale-claim sweep below.
+    # Drifted same-host readings (#117505) are not proof of death.
     from gateway.status import start_time_fingerprints_match
     return start_time_fingerprints_match(started_at, current)
 
 
 def _live_owner_stale_after_seconds() -> Optional[float]:
-    """Age past which a claimed/running row with a LIVE owner is treated as wedged.
+    """Age past which a claimed/running row with a live owner warrants a warning.
 
     Derived from the existing knobs, never a bare wall-clock constant:
-    ``max(3 × HERMES_CRON_TIMEOUT, cron script timeout, 7200)``. Returns ``None`` (never reclaim
-    live owners — today's behaviour) when the inactivity timeout is 0/unlimited or not a finite
-    positive number: with no bound to derive from, fail closed.
+    ``max(3 × HERMES_CRON_TIMEOUT, cron script timeout, 7200)``. A finite age cannot prove
+    process death or lack of progress. Returns ``None`` for an unlimited or invalid timeout.
     """
     from cron.scheduler import _cron_inactivity_seconds
     from cron.scheduler_script import _get_script_timeout
@@ -171,14 +173,18 @@ def _claim_age_seconds(claimed_at: str) -> float:
 
 
 def _prune_unlocked(conn: sqlite3.Connection) -> None:
-    conn.execute(
-        """DELETE FROM executions WHERE id IN (
-             SELECT id FROM executions
+    rows = conn.execute(
+        """SELECT * FROM executions
              WHERE status IN ('completed','failed','unknown')
-             ORDER BY finished_at DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?
-           )""",
+             ORDER BY finished_at DESC, claimed_at DESC, id DESC LIMIT -1 OFFSET ?""",
         (max(0, int(MAX_TERMINAL_EXECUTIONS)),),
-    )
+    ).fetchall()
+    for row in rows:
+        # Preserve native identity atomically with pruning. A terminal status
+        # alone never asserts that its process or descendants have exited.
+        conn.execute('INSERT OR IGNORE INTO execution_history VALUES(?,?,?)',
+                     (row['id'], json.dumps(dict(row), sort_keys=True), _hermes_now().isoformat()))
+        conn.execute('DELETE FROM executions WHERE id=?', (row['id'],))
 
 
 def create_execution(
@@ -244,15 +250,22 @@ def adopt_claimed_execution(execution_id: str) -> Optional[Dict[str, Any]]:
     """
     pid = os.getpid()
     process_started_at = _process_start_time(pid)
+    try:
+        cgroup = Path(f'/proc/{pid}/cgroup').read_text()
+        writer_scope = json.dumps({'cgroup': cgroup, 'pgrp': os.getpgrp(),
+            'dedicated_process_group': os.getpgrp() == pid, 'pid': pid,
+            'process_start': process_started_at}, sort_keys=True)
+    except OSError:
+        writer_scope = None  # Missing capture never proves scope termination.
     now = _hermes_now().isoformat()
     with _transaction() as conn:
         cur = conn.execute(
             """UPDATE executions
                SET process_id=?, pid=?, process_started_at=?,
                    status='running', started_at=?, handoff_pending=0,
-                   handoff_started_at=NULL
+                   handoff_started_at=NULL, writer_scope=?
                WHERE id=? AND status='claimed' AND handoff_pending=1""",
-            (_PROCESS_ID, pid, process_started_at, now, execution_id),
+            (_PROCESS_ID, pid, process_started_at, now, writer_scope, execution_id),
         )
         if cur.rowcount != 1:
             return None
@@ -299,8 +312,8 @@ def finish_execution(
         )
         if cur.rowcount != 1:
             return None
-        _prune_unlocked(conn)
         record = _fetch(conn, execution_id)
+        _prune_unlocked(conn)
     _emit_execution_state(record, delivery_outcome=delivery_outcome)
     return record
 
@@ -309,17 +322,31 @@ _OWNER_GONE_REASON = (
     "Scheduler restarted after this execution's owner exited before a durable "
     "terminal state; whether side effects ran is unknown."
 )
-_OWNER_WEDGED_REASON = (
-    "Owner process is still alive but the claim outlived the derived stale bound; "
-    "treated as wedged (#115692). The process was not terminated; whether side effects "
-    "ran is unknown."
-)
+def _warn_live_owner_once(row: Any, age: float, bound: float) -> None:
+    """Bounded, profile-scoped diagnostics; do not turn age into a retry permit."""
+    import logging
+
+    # Lazy state also supports activating this function in an existing gateway.
+    warned = globals().setdefault('_warned_live_claims', {})
+    path = EXECUTIONS_FILE or (get_hermes_home().resolve() / 'cron' / 'executions.db')
+    key = (str(path.resolve()), row['id'])
+    if key in warned:
+        return
+    warned[key] = None
+    if len(warned) > MAX_TERMINAL_EXECUTIONS:
+        warned.pop(next(iter(warned)))
+    logging.getLogger(__name__).warning(
+        'Cron execution %s for job %s has a live or unverified owner after %.0fs '
+        '(warning bound %.0fs); preserving the execution and blocking duplicate work. '
+        'The inactivity watchdog remains responsible for confirmed stalls.',
+        row['id'], row['job_id'], age, bound)
 
 
 def recover_interrupted_executions() -> int:
-    """Mark abandoned attempts unknown without scheduling retries: rows whose owner is provably
-    dead, plus rows whose live owner holds a claim older than the derived stale bound (the
-    process is not killed)."""
+    """Mark only provably dead/reused owners unknown, without scheduling retries.
+
+    Releasing a long but active worker before it exits permits a concurrent fire.
+    """
     now = _hermes_now().isoformat()
     changed = 0
     recovered: List[Dict[str, Any]] = []
@@ -329,7 +356,7 @@ def recover_interrupted_executions() -> int:
     stale_after_resolved = False
     with _transaction() as conn:
         rows = conn.execute(
-            """SELECT id, status, process_id, pid, process_started_at,
+            """SELECT id, job_id, status, process_id, pid, process_started_at,
                       handoff_pending, handoff_started_at, claimed_at
                FROM executions
                WHERE status IN ('claimed','running')"""
@@ -339,20 +366,14 @@ def recover_interrupted_executions() -> int:
                 continue
             reason = _OWNER_GONE_REASON
             if _owner_is_live(int(row["pid"]), row["process_started_at"]):
-                # A live owner is normally a legitimately running job. A worker permanently
-                # deadlocked (e.g. futex_wait behind a route/proxy flip, #115692) also passes
-                # this check, so a claim older than the derived bound is treated as wedged
-                # and released — the external-worker wait loop polls this ledger for a
-                # terminal status, so the job can fire again. The wedged worker PROCESS is
-                # NOT terminated here (leaked until host restart); rows owned by this process
-                # (process_id == _PROCESS_ID, in-process runs) are skipped above and remain
-                # out of scope.
                 if not stale_after_resolved:
                     stale_after = _live_owner_stale_after_seconds()
                     stale_after_resolved = True
-                if stale_after is None or _claim_age_seconds(row["claimed_at"]) <= stale_after:
-                    continue
-                reason = _OWNER_WEDGED_REASON
+                if stale_after is not None:
+                    age = _claim_age_seconds(row['claimed_at'])
+                    if age > stale_after:
+                        _warn_live_owner_once(row, age, stale_after)
+                continue
             handoff_started_at = row["handoff_started_at"]
             if (
                 row["handoff_pending"]

@@ -176,6 +176,20 @@ class TurnFacadeMixin:
             raise
         finally:
             try:
+                # An exact turn boundary even when preflight/lease admission raised or
+                # returned early. Policy consumers must not retain a previous turn's grant.
+                from agent.turn_input import capture_turn_input
+                from hermes_cli.lifecycle import invoke_hook
+                bound_session = (getattr(self, "_policy_turn_session_id", session_id)
+                                 if getattr(self, "_current_turn_id", None) == relay_turn_id else session_id)
+                invoke_hook("on_turn_end", session_id=bound_session, turn_id=relay_turn_id,
+                            initial_session_id=session_id, final_session_id=getattr(self, "session_id", session_id),
+                            task_id=effective_task_id, platform=task_context["platform"],
+                            platform_message_id=persist_user_platform_id,
+                            trusted_turn_input=dict(capture_turn_input(self, persist_user_platform_id)))
+            except Exception:
+                logger.warning("on_turn_end hook dispatch failed", exc_info=True)
+            try:
                 if relay_turn is not None:
                     relay_runtime.SESSION_COORDINATOR.end_turn(relay_turn, outcome=relay_outcome)
             finally:

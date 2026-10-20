@@ -954,6 +954,9 @@ class RelaySessionCoordinator:
         turn = RelayTurnContext(lease=lease, turn_id=turn_id, task_id=task_id)
         key = (lease.profile_key, lease.session_id)
         with self._active_turns_lock:
+            # Track exact native lifetimes even when Relay telemetry is disabled
+            # or a concurrent turn cannot own the physical instrumentation stack.
+            self._register_native_turn(turn)
             if self._active_turns.get(key):
                 # One physical scope stack per session; concurrent turns' sibling scopes would not close LIFO.
                 turn.relay_enabled = False
@@ -1071,17 +1074,52 @@ class RelaySessionCoordinator:
         with self._active_turns_lock:
             return bool(self._active_turns.get((profile_key, session_id)))
 
+    def _register_native_turn(self, turn: RelayTurnContext) -> None:
+        # Lazy attributes preserve existing instances during bounded source
+        # activation. A turn begun before activation stays unknown, never ended.
+        with self._active_turns_lock:
+            if not hasattr(self, "_native_turns"):
+                self._native_turns = {}
+                self._ended_native_turns = {}
+            key = (turn.lease.profile_key, turn.lease.session_id, turn.turn_id)
+            self._native_turns.setdefault(key, set()).add(id(turn))
+            self._ended_native_turns.pop(key, None)
+
+    def turn_state(self, *, profile_key: str, session_id: str, turn_id: str) -> str:
+        """Read exact process-local native liveness: active, ended or unknown.
+
+        Absence is not proof of completion. Completed identities are bounded;
+        active identities are never expired by wall clock or telemetry status.
+        """
+        key = (profile_key, session_id, turn_id)
+        with self._active_turns_lock:
+            if getattr(self, "_native_turns", {}).get(key):
+                return "active"
+            if key in getattr(self, "_ended_native_turns", {}):
+                return "ended"
+            return "unknown"
+
     def _unregister_active_turn(self, turn: RelayTurnContext) -> None:
-        if not turn._active_registered:
-            return
         key = (turn.lease.profile_key, turn.lease.session_id)
         with self._active_turns_lock:
-            active = self._active_turns.get(key)
-            if active is not None:
-                active.discard(id(turn))
-                if not active:
-                    del self._active_turns[key]
-            turn._active_registered = False
+            if turn._active_registered:
+                active = self._active_turns.get(key)
+                if active is not None:
+                    active.discard(id(turn))
+                    if not active:
+                        del self._active_turns[key]
+                turn._active_registered = False
+            native_key = (*key, turn.turn_id)
+            native = getattr(self, "_native_turns", {}).get(native_key)
+            # Only a native begin followed by finalization can prove completion.
+            # Old active frames and evicted history remain unknown.
+            if native is not None and turn.closed:
+                native.discard(id(turn))
+                if not native:
+                    del self._native_turns[native_key]
+                    self._ended_native_turns[native_key] = True
+                    while len(self._ended_native_turns) > 4096:
+                        del self._ended_native_turns[next(iter(self._ended_native_turns))]
 
     def finish_logical_calls(self, turn: RelayTurnContext, *, outcome: str) -> None:
         """Close logical LLM children before sibling task aggregation scopes."""
@@ -1280,6 +1318,8 @@ def _reset_for_tests() -> None:
     """Reset all profile-scoped Relay hosts for isolated tests."""
     with SESSION_COORDINATOR._active_turns_lock:
         SESSION_COORDINATOR._active_turns.clear()
+        getattr(SESSION_COORDINATOR, "_native_turns", {}).clear()
+        getattr(SESSION_COORDINATOR, "_ended_native_turns", {}).clear()
     HOST_REGISTRY.shutdown_all()
     _PLUGIN_CONFIGURATION.reset_for_tests()
     _PROFILE_KEY_CACHE.clear()

@@ -13,6 +13,51 @@ from typing import Any, Dict, Optional
 from agent.usage_pricing import normalize_usage
 
 _SENSITIVE_HOOK_KEYS = {"api_key", "authorization", "proxy_authorization", "cookie", "set_cookie"}
+USAGE_NORMALIZATION_VERSION = "hermes-canonical-v1"
+
+
+def usage_summary_for_hook(raw_usage: Any, *, provider: str, api_mode: str) -> Optional[Dict[str, Any]]:
+    """Canonical buckets plus wire-field presence; absent cache is not a cache miss.
+
+    Only booleans and normalized counts leave this function. Pydantic SDK defaults
+    are excluded so an absent optional field is distinguishable from an explicit 0.
+    """
+    if raw_usage is None:
+        return None
+    from dataclasses import asdict
+    from agent.usage_pricing import _ANTHROPIC_USAGE_SHAPE, _CODEX_USAGE_SHAPE, _CHAT_USAGE_SHAPE
+
+    if hasattr(raw_usage, "model_dump"):
+        try:
+            reported = raw_usage.model_dump(exclude_unset=True)
+        except TypeError:
+            reported = _model_dump(raw_usage)
+    else:
+        reported = raw_usage
+
+    def path_present(path):
+        value = reported
+        for name in path:
+            value = value.get(name) if isinstance(value, dict) else getattr(value, name, None)
+            if value is None:
+                return False
+        return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+    anthropic = api_mode == "anthropic_messages" or provider == "anthropic"
+    shape = _ANTHROPIC_USAGE_SHAPE if anthropic else _CODEX_USAGE_SHAPE if api_mode == "codex_responses" else _CHAT_USAGE_SHAPE
+    prompt, output, read, write = [any(path_present(path) for path in paths) for paths in shape]
+    cu = normalize_usage(raw_usage, provider=provider, api_mode=api_mode)
+    summary = asdict(cu)
+    summary.pop("raw_usage", None)
+    summary.update(prompt_tokens=cu.prompt_tokens, total_tokens=cu.total_tokens,
+                   normalization_version=USAGE_NORMALIZATION_VERSION,
+                   field_presence={"input_tokens": prompt if anthropic else prompt and read and write,
+                       "output_tokens": output, "cache_read_tokens": read, "cache_write_tokens": write,
+                       "reasoning_tokens": any(path_present(path) for path in (
+                           ("output_tokens_details", "reasoning_tokens"), ("completion_tokens_details", "reasoning_tokens"))),
+                       "prompt_tokens": prompt and read and write if anthropic else prompt,
+                       "total_tokens": prompt and output and (read and write if anthropic else True)})
+    return summary
 
 
 def _model_dump(value: Any) -> Any:
@@ -36,17 +81,8 @@ class ApiRequestHooksMixin:
         """Token buckets for ``post_api_request`` plugins (no raw ``response`` object)."""
         if response is None:
             return None
-        raw_usage = getattr(response, "usage", None)
-        if not raw_usage:
-            return None
-        from dataclasses import asdict
-
-        cu = normalize_usage(raw_usage, provider=self.provider, api_mode=self.api_mode)
-        summary = asdict(cu)
-        summary.pop("raw_usage", None)
-        summary["prompt_tokens"] = cu.prompt_tokens
-        summary["total_tokens"] = cu.total_tokens
-        return summary
+        raw_usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+        return usage_summary_for_hook(raw_usage, provider=self.provider, api_mode=self.api_mode)
 
     @staticmethod
     def _hook_payload_max_chars() -> int:
@@ -176,6 +212,8 @@ class ApiRequestHooksMixin:
                 task_id=task_id,
                 turn_id=turn_id,
                 api_request_id=api_request_id,
+                physical_attempt_id=getattr(self, '_current_api_physical_attempt_id', ''),
+                attempt_started_at=getattr(self, '_current_api_attempt_started_at', api_start_time),
                 session_id=self.session_id or "",
                 platform=self.platform or "",
                 model=self.model,
@@ -186,6 +224,7 @@ class ApiRequestHooksMixin:
                 api_duration=ended_at - api_start_time,
                 started_at=api_start_time,
                 ended_at=ended_at,
+                provider_dispatched=False if api_kwargs is None else None,
                 status_code=status_code,
                 retry_count=retry_count,
                 max_retries=max_retries,

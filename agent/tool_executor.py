@@ -650,19 +650,22 @@ def _blocked_tool_result(agent, ref: _ToolCallRef, *, block_message: Optional[st
 
 def _pre_tool_block(agent, ref: _ToolCallRef):
     """Run ``pre_tool_call`` plugin hooks; returns ``(block_message, final_args)`` with any
-    hook-modified args applied. Hook failures never block."""
+    hook-modified args applied. A failed policy dispatcher blocks execution."""
     try:
         from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
+        from agent.turn_input import turn_input_for_hooks
 
         block_msg, modified_args = _dispatch_pre_tool_call_hooks(
             ref.name,
             ref.args,
             **tool_hook_ids(agent, ref.task_id, ref.call_id),
+            platform_message_id=getattr(agent, "_persist_user_message_platform_id", None),
+            trusted_turn_input=turn_input_for_hooks(agent),
             middleware_trace=list(ref.trace),
         )
         return block_msg, (ref.args if modified_args is None else modified_args)
-    except Exception:
-        return None, ref.args
+    except Exception as exc:
+        return f"BLOCKED: pre_tool_call policy dispatch failed ({type(exc).__name__})", ref.args
 
 
 def _dispatch_authorized_once(

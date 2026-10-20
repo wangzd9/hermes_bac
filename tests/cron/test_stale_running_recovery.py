@@ -1,11 +1,4 @@
-"""Live-but-deadlocked cron workers (#115692).
-
-A worker wedged on a lock passes ``_owner_is_live()`` forever, so its ``running`` row was never
-reclaimed and every future fire of the job was skipped. ``recover_interrupted_executions`` now
-also releases a live-owned claim once it outlives a bound derived from the existing timeouts
-(``max(3 × HERMES_CRON_TIMEOUT, script timeout, 7200)``) and fails closed when the inactivity
-timeout is unlimited or not a finite positive number.
-"""
+"""A live worker's age is an alert threshold, never evidence of interrupted work."""
 
 from __future__ import annotations
 
@@ -44,17 +37,18 @@ def _status(eid: str) -> str:
         return conn.execute("SELECT status FROM executions WHERE id=?", (eid,)).fetchone()["status"]
 
 
-def test_live_owner_stale_claim_gets_recovered(monkeypatch):
-    """A live-owned claim older than the derived bound is released as ``unknown``; the bound
-    follows the configured timeouts rather than a fixed wall-clock constant."""
+def test_live_owner_stale_claim_stays_running(monkeypatch, caplog):
+    """Age can emit one warning without granting a concurrent worker permission."""
     monkeypatch.setenv("HERMES_CRON_TIMEOUT", "600")
     bound = executions_mod._live_owner_stale_after_seconds()
     assert bound is not None
     assert bound == pytest.approx(7200.0)  # max(3×600, 3600 script default, 7200 floor)
 
     eid = _seed_running("job-stale", age_seconds=bound + 60)
-    assert recover_interrupted_executions() == 1
-    assert _status(eid) == "unknown"
+    assert recover_interrupted_executions() == 0
+    assert recover_interrupted_executions() == 0
+    assert _status(eid) == "running"
+    assert len([record for record in caplog.records if eid in record.message]) == 1
 
     # A larger inactivity timeout widens the bound: the same age is no longer stale.
     monkeypatch.setenv("HERMES_CRON_TIMEOUT", "3600")
@@ -76,8 +70,6 @@ def test_live_owner_recent_claim_not_recovered(monkeypatch, timeout):
     recovered = recover_interrupted_executions()
 
     assert _status(recent) == "running"
-    if timeout == "600":
-        assert recovered == 1 and _status(ancient) == "unknown"
-    else:
+    if timeout != "600":
         assert executions_mod._live_owner_stale_after_seconds() is None
-        assert recovered == 0 and _status(ancient) == "running"
+    assert recovered == 0 and _status(ancient) == "running"

@@ -4,6 +4,9 @@ import concurrent.futures
 import contextlib
 
 
+# Observer payload contract; no dispatch authority is granted by this hook.
+OBSERVER_CONTRACT_VERSION = 1
+
 def tick(verbose=True, adapters=None, loop=None, sync=True, *, can_dispatch=None):
     from hermes_cli.backend_retirement import retirement
 
@@ -37,6 +40,11 @@ def _tick_admitted(
         return 0
 
     try:
+        # Observers run even while dispatch is paused; result collection and
+        # liveness must remain visible. Hooks never receive a dispatch permit.
+        from hermes_cli.lifecycle import invoke_hook
+        invoke_hook("on_scheduler_tick", home=_sched._get_hermes_home(),
+                    hook_contract_version=OBSERVER_CONTRACT_VERSION)
         # `hermes pause` ESTOP: skip dispatch, never touch in-flight runs; check_paused logs once.
         with contextlib.suppress(ImportError):
             from agent.estop import check_paused as _estop_check_paused

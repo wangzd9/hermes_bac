@@ -2574,6 +2574,14 @@ class FeishuAdapter(BasePlatformAdapter):
     async def _process_inbound_message(
         self, *, data: Any, message: Any, sender_id: Any, chat_type: str, message_id: str, is_bot: bool = False,
     ) -> None:
+        # Capture authored content before text attachments are appended. Forwarded,
+        # synthetic and media-only messages carry no authority receipt.
+        primary_text = None
+        if getattr(message, "message_type", "") in {"text", "post"}:
+            primary = self._normalize(getattr(message, "message_type", ""),
+                                      getattr(message, "content", "") or "",
+                                      getattr(message, "mentions", None))
+            primary_text = _strip_edge_self_mentions(primary.text_content, list(primary.mentions))
         text, inbound_type, media_urls, media_types, media_text_inlined, mentions = await self._extract_message_content(message)
         if inbound_type == MessageType.TEXT:
             text = _strip_edge_self_mentions(text, mentions)
@@ -2629,6 +2637,11 @@ class FeishuAdapter(BasePlatformAdapter):
             channel_prompt=self._resolve_channel_prompt(chat_id, thread_id or None),
             timestamp=datetime.now(),
         )
+        if primary_text is not None:
+            from gateway.native_turn_input import NativePrimaryInput
+            normalized._native_primary_input = NativePrimaryInput(
+                "feishu", str(getattr(source, "chat_id", "") or ""), str(getattr(source, "user_id", "") or ""),
+                str(message_id or ""), primary_text, is_bot)
         await self._dispatch_inbound_event(normalized)
 
     async def _dispatch_inbound_event(self, event: MessageEvent) -> None:
@@ -2668,6 +2681,7 @@ class FeishuAdapter(BasePlatformAdapter):
         existing.media_urls.extend(event.media_urls)
         existing.media_types.extend(event.media_types)
         existing.media_text_inlined.extend(event.media_text_inlined)
+        existing._native_primary_input = None
         if event.text:
             existing.text = self._merge_caption(existing.text, event.text)
         existing.timestamp = event.timestamp
@@ -2928,6 +2942,9 @@ class FeishuAdapter(BasePlatformAdapter):
             return
 
         existing.text = next_text
+        # The batch has multiple authorship events but only one final message id.
+        # Do not attach one message's authorization text to another message's id.
+        existing._native_primary_input = None
         existing.media_urls.extend(event.media_urls)
         existing.media_types.extend(event.media_types)
         existing.media_text_inlined.extend(event.media_text_inlined)

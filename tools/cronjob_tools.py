@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Dict, List, Optional, Union
 
 import copy
@@ -15,6 +16,30 @@ import copy
 from hermes_constants import display_hermes_home
 
 logger = logging.getLogger(__name__)
+
+# Trusted Python observers only; deliberately absent from model schemas.
+EVENT_OBSERVER_CAPABILITIES = MappingProxyType({
+    "api_major": 1, "api_minor": 0, "keyword": "observer",
+    "stage_schema_major": 1,
+    "stages": frozenset({"request_entered", "claim_decided", "run_registration", "native_return"}),
+})
+
+
+def _observe_event(observer, stage, outcome, **snapshot):
+    """Diagnostic failures cannot enter the job's failure/claim path.
+
+    Callbacks receive no prompt, credentials, delivery target or exception text.
+    Trusted observers must do bounded local work without an admission lock.
+    """
+    if observer is None:
+        return
+    at = time.time()
+    captured = {"outcome": outcome, "monotonic_ns": time.monotonic_ns(), **snapshot}
+    try:
+        observer(stage=stage, at=at, snapshot=captured)
+    except Exception:
+        with contextlib.suppress(Exception):
+            logger.warning("Cron event observation degraded at %s", stage, exc_info=False)
 
 # Heartbeat cadence keeping the caller's inactivity watchdog at bay while a manual
 # `cronjob(action="run")` executes in-process (comfortably below HERMES_AGENT_TIMEOUT).
@@ -181,14 +206,19 @@ _ALREADY_RUNNING_ERROR = (
     "manual run is executing it); not started again.")
 
 
-def _claim_for_manual_run(job_id: str, log_label: str):
+def _claim_for_manual_run(job_id: str, log_label: str, *, observer=None):
     """At-most-once claim shared by the sync and background run paths: ``(claimed_job, None)`` or
     ``(None, error_dict)`` in the ``_execute_job_now`` shape. A lost claim is labelled precisely —
     claim_job_for_fire also returns False for paused/disabled/missing jobs, not just in-flight ones."""
+    claim_decided = False
     try:
         claimed_job = claim_job_for_fire(job_id, manual=True, return_job=True)
+        claim_decided = True
         if isinstance(claimed_job, dict):
+            _observe_event(observer, "claim_decided", "ACQUIRED", job_id=job_id,
+                           execution_id=claimed_job.get("execution_id"))
             return claimed_job, None
+        _observe_event(observer, "claim_decided", "NOT_ACQUIRED", job_id=job_id)
         refreshed = get_job(job_id)
         if refreshed is None:
             reason = "Job no longer exists; nothing to run."
@@ -198,18 +228,22 @@ def _claim_for_manual_run(job_id: str, log_label: str):
             reason = "Job is already being fired by the scheduler; not run again."
         return None, {"claimed": False, "success": False, "error": reason}
     except Exception as e:
+        if not claim_decided:
+            _observe_event(observer, "claim_decided", "ERROR_OR_UNKNOWN", job_id=job_id,
+                           exception_type=type(e).__name__)
         logger.error("Failed to claim cron job %s for %s: %s", job_id, log_label, e)
         with contextlib.suppress(Exception):
             mark_job_run(job_id, False, str(e))
         return None, {"claimed": True, "success": False, "error": str(e)}
 
 
-def _execute_job_now(job: Dict[str, Any], extra_prompt: Optional[str] = None) -> Dict[str, Any]:
+def _execute_job_now(job: Dict[str, Any], extra_prompt: Optional[str] = None, *, observer=None) -> Dict[str, Any]:
     """Run a job now, outside the scheduler tick: claim via ``claim_job_for_fire`` (the ticker's
     CAS, so a concurrent tick cannot double-fire and next_run_at advances), then fire through
     the shared ``run_one_job`` body. Returns {"claimed", "success", "error"}."""
-    claimed_job, err = _claim_for_manual_run(job["id"], "immediate run")
-    return err if err is not None else _run_claimed_job(claimed_job, extra_prompt=extra_prompt)
+    observer_args = {"observer": observer} if observer is not None else {}
+    claimed_job, err = _claim_for_manual_run(job["id"], "immediate run", **observer_args)
+    return err if err is not None else _run_claimed_job(claimed_job, extra_prompt=extra_prompt, **observer_args)
 
 
 @contextlib.contextmanager
@@ -264,7 +298,7 @@ def _run_heartbeat(job_name: str):
             thread.join(timeout=_CRON_RUN_HEARTBEAT_INTERVAL + 1)
 
 
-def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) -> Dict[str, Any]:
+def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None, *, observer=None) -> Dict[str, Any]:
     """Fire an already-claimed job through the shared ``run_one_job`` body (split from
     ``_execute_job_now`` so the background path can claim synchronously and hand the run
     to a worker). Returns {"claimed": True, "success": bool, "error": ...}."""
@@ -280,7 +314,15 @@ def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) ->
         # In-flight dedupe (idea from #53395 by @izumi0uu): the fire claim's TTL (300s) is routinely
         # outlived by real jobs, so it alone cannot stop a manual run from double-firing a job the ticker
         # (or another manual run) is still executing.
-        if not try_register_running_job(job_id):
+        try:
+            registered = try_register_running_job(job_id)
+        except Exception as exc:
+            _observe_event(observer, "run_registration", "ERROR_OR_UNKNOWN", job_id=job_id,
+                           exception_type=type(exc).__name__)
+            raise
+        _observe_event(observer, "run_registration", "REGISTERED" if registered else "NOT_REGISTERED",
+                       job_id=job_id, execution_id=job.get("execution_id"))
+        if not registered:
             return {"claimed": True, "success": False, "error": _ALREADY_RUNNING_ERROR}
         _registered = True
 
@@ -340,7 +382,7 @@ def _run_claimed_job(job: Dict[str, Any], extra_prompt: Optional[str] = None) ->
 
 
 def execute_job_for_event(
-    job_ref: str, extra_prompt: Optional[str] = None
+    job_ref: str, extra_prompt: Optional[str] = None, *, observer=None
 ) -> Dict[str, Any]:
     """Fire an existing cron job in response to an external event.
 
@@ -355,20 +397,38 @@ def execute_job_for_event(
     stored prompt is never mutated), exactly like ``action='run'`` with a
     ``prompt`` argument.
 
+    A trusted Python caller may pass ``observer(stage=..., at=..., snapshot=...)``
+    after negotiating ``EVENT_OBSERVER_CAPABILITIES``. This local, bounded
+    diagnostic callback cannot alter native execution and ordinary callback
+    errors are isolated from the original job result.
+
     Returns the ``_execute_job_now`` result shape:
     ``{"claimed": bool, "success": bool, "error": str|None}``.
     """
+    _observe_event(observer, "request_entered", "ENTERED")
+    result = None
+    outcome = "ERROR_OR_UNKNOWN"
     try:
-        job = resolve_job_ref(job_ref)
-    except AmbiguousJobReference as e:
-        return {"claimed": False, "success": False, "error": str(e)}
-    if job is None:
-        return {
-            "claimed": False,
-            "success": False,
-            "error": f"Cron job '{job_ref}' not found.",
-        }
-    return _execute_job_now(job, extra_prompt=extra_prompt)
+        try:
+            job = resolve_job_ref(job_ref)
+        except AmbiguousJobReference as e:
+            outcome = "AMBIGUOUS_JOB"
+            result = {"claimed": False, "success": False, "error": str(e)}
+            return result
+        if job is None:
+            outcome = "UNKNOWN_JOB"
+            result = {"claimed": False, "success": False,
+                      "error": f"Cron job '{job_ref}' not found."}
+            return result
+        observer_args = {"observer": observer} if observer is not None else {}
+        result = _execute_job_now(job, extra_prompt=extra_prompt, **observer_args)
+        outcome = "RETURNED"
+        return result
+    finally:
+        _observe_event(observer, "native_return", outcome,
+                       result={key: result.get(key) for key in ("claimed", "success")}
+                       if isinstance(result, dict) else None,
+                       has_error=bool(result.get("error")) if isinstance(result, dict) else None)
 
 
 def _latest_job_output_excerpt(job_id: str, max_chars: int = 2000) -> Optional[str]:

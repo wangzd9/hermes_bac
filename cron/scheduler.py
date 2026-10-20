@@ -1321,7 +1321,8 @@ def drain_delivery_queue(adapters, loop) -> int:
             adapters=adapters,
             loop=loop,
             for_failure=queued_for_failure,
-        )
+        ),
+        on_terminal=_notify_queued_cron_delivery,
     )
 
 
@@ -2440,6 +2441,33 @@ def run_job(
     job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
     cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
 ) -> tuple[bool, str, str, Optional[str]]:
+    """Freeze an explicitly configured pool before loading its script or context."""
+    from cron.role_pool_scheduler import current_pool_routing
+    job = current_pool_routing(job)
+    if job.get('role_pool') is None:
+        return _run_job_body(job, defer_agent_teardown=defer_agent_teardown,
+                             extra_prompt=extra_prompt, cancel_event=cancel_event,
+                             execution_id=execution_id)
+    from cron.role_pool_scheduler import prepare_role_pool_run, RolePoolUnavailable
+    session_id = f"cron_{job['id']}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+    try:
+        with prepare_role_pool_run(job, execution_id=execution_id, session_id=session_id) as scoped:
+            if scoped is None:
+                return True, '角色池当前空闲、暂停或等待切换，本轮未启动模型。\n', SILENT_MARKER, None
+            return _run_job_body(scoped, defer_agent_teardown=defer_agent_teardown,
+                                 extra_prompt=extra_prompt, cancel_event=cancel_event,
+                                 execution_id=execution_id)
+    except (RolePoolUnavailable, OSError, ValueError, KeyError, TypeError) as error:
+        # Pool/configuration failures never fall back to the job's old root.
+        logger.error("Job '%s': role pool admission failed (%s)", job['id'], type(error).__name__)
+        message = '角色池运行范围校验失败，本轮未启动模型（'+type(error).__name__+'）。'
+        return False, message+'\n', '', message
+
+
+def _run_job_body(
+    job: dict, *, defer_agent_teardown: Optional[list] = None, extra_prompt: Optional[str] = None,
+    cancel_event: Optional[_CancelEventLike] = None, execution_id: Optional[str] = None,
+) -> tuple[bool, str, str, Optional[str]]:
     """Execute a single cron job. Returns (success, full_output_doc, final_response, error).
     ``defer_agent_teardown``: if a list, the live agent is appended instead of torn down; the caller
     MUST call ``_teardown_cron_agent(agent)`` AFTER delivery (a torn-down async client can't
@@ -2463,7 +2491,8 @@ def run_job(
         return early
     from run_agent import AIAgent
 
-    _cron_session_id = f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}"
+    _cron_session_id = (job.get('_role_pool_session_id')
+                        or f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
     logger.info("Running job '%s' (ID: %s)", job_name, job_id)
     logger.info("Prompt: %s", prompt[:100])
 
@@ -2908,6 +2937,60 @@ class _RunDelivery:
     incident_acked: bool = False
     failure_incident_id: Optional[str] = None
     side_effect_ownership_lost: bool = False
+    execution_id: str = ""
+    agent_identity: Optional[dict] = None
+    hook_metadata: Optional[dict] = None
+    delivery_outcome: str = "unknown"
+    delivery_stage: str = "native_final"
+
+
+def _transform_cron_delivery(d: _RunDelivery, content: str, final_response: str):
+    """Let an output adapter use the native saver/channel without owning a second sender."""
+    from hermes_cli.lifecycle import has_hook, invoke_hook
+    if not has_hook("transform_cron_result"):
+        return content, False
+    results = invoke_hook("transform_cron_result", job=dict(d.job), execution_id=d.execution_id,
+        agent_identity=dict(d.agent_identity or {}), content=content, final_response=final_response,
+        success=d.success)
+    for result in results:
+        if (isinstance(result, dict) and isinstance(result.get("content"), str)
+                and type(result.get("suppress", False)) is bool
+                and isinstance(result.get("metadata", {}), dict)):
+            d.hook_metadata = result.get("metadata", {})
+            return result["content"], result.get("suppress", False)
+    return content, False
+
+
+def _notify_cron_delivery(d: _RunDelivery) -> None:
+    try:
+        from hermes_cli.lifecycle import has_hook, invoke_hook
+        if d.hook_metadata is None or not has_hook("post_cron_delivery"):
+            return
+        invoke_hook("post_cron_delivery", job=dict(d.job), execution_id=d.execution_id,
+            metadata=d.hook_metadata, outcome=d.delivery_outcome,
+            home=str(_get_hermes_home()),
+            content_sha256=d.job.get("_cron_delivery_content_sha256"), stage=d.delivery_stage,
+            attempted=d.delivery_attempted, success=d.success,
+            delivery_error=bool(d.delivery_error),
+            unverified_targets=d.job.get("last_delivery_unverified") or [],
+            queued=d.job.get("last_delivery_queued") or None)
+    except Exception:
+        logger.warning("Cron delivery outcome hook failed", exc_info=True)
+
+
+def _notify_queued_cron_delivery(row: dict, error: Optional[str]) -> None:
+    """Receipt for this original gateway send, only after its terminal commit."""
+    job = row["job"]
+    metadata = job.get("_cron_result_hook_metadata")
+    if not isinstance(metadata, dict):
+        return
+    outcome = ("failed" if error else "suppressed" if job.get("_notification_all_targets_suppressed")
+               else "delivered")
+    job.pop("last_delivery_queued", None)
+    delivery = _RunDelivery(job=job, success=not row["for_failure"], error=None,
+        execution_id=row["execution_id"], hook_metadata=metadata, delivery_attempted=True,
+        delivery_error=error, delivery_outcome=outcome, delivery_stage="native_queue_terminal")
+    _notify_cron_delivery(delivery)
 
 
 def _save_compose_deliver(
@@ -2941,8 +3024,9 @@ def _save_compose_deliver(
     ) = _compose_run_delivery(
         job, success=d.success, error=d.error, final_response=final_response,
         output_file=output_file, agent_declared=d.agent_declared)
+    deliver_content, hook_suppressed = _transform_cron_delivery(d, deliver_content, final_response)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
-    d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
+    d.should_deliver = bool(deliver_content.strip()) and not _silent_alert and not hook_suppressed
     if d.should_deliver and not d.success and job.get("_model_unreachable"):
         # The model was never reached and a bounded automatic re-run will be scheduled
         # (cron/unreachable_retry.py): hold the failure notice — the re-run either
@@ -2977,6 +3061,10 @@ def _save_compose_deliver(
             if not owns_delivery:
                 raise _FireClaimLostDuringSideEffect
             d.delivery_attempted = True
+            if d.hook_metadata is not None:
+                # The original durable queue serializes this metadata with its
+                # job; it does not create another sender or a report execution.
+                job["_cron_result_hook_metadata"] = d.hook_metadata
             d.delivery_error = _deliver_result(
                 job,
                 deliver_content,
@@ -3054,6 +3142,7 @@ def _finish_completed_run(d: _RunDelivery, fire_owner: Optional[str], execution_
         incident_acked=d.incident_acked,
         success=d.success,
     )
+    d.delivery_outcome = delivery_outcome
     if delivery_outcome in ("delivered", "not_configured") and not d.success:
         # Failure ping left the process (or had a configured target): mark the incident alerted.
         _mark_incident_alerted(d.failure_incident_id)
@@ -3118,6 +3207,7 @@ def _run_one_job_body(
             job["id"], source="direct", scheduled_instant=job.get("_scheduled_instant"))["id"]
     delivery_attempted = False
     delivery_error = None
+    d = None
     from agent.secret_scope import (
         build_profile_secret_scope, reset_secret_scope, set_secret_scope)
 
@@ -3217,7 +3307,12 @@ def _run_one_job_body(
 
         # Agent is still live through delivery; wrap ALL of save/compose/deliver in try/finally so a
         # raise anywhere still tears the deferred agent down.
-        d = _RunDelivery(job=job, success=success, error=error, agent_declared=agent_declared)
+        agent = _deferred_agents[-1] if _deferred_agents else None
+        agent_identity = {name: getattr(agent, attribute, None) for name, attribute in (
+            ("session_id", "session_id"), ("model", "model"), ("provider", "provider"),
+            ("model_request_id", "_current_api_request_id"))}
+        d = _RunDelivery(job=job, success=success, error=error, agent_declared=agent_declared,
+                         execution_id=execution_id, agent_identity=agent_identity)
         try:
             _save_compose_deliver(
                 d, fence, final_response, output, adapters=adapters, loop=loop, verbose=verbose,
@@ -3319,6 +3414,8 @@ def _run_one_job_body(
     finally:
         # Function-level on purpose: must scope delivery, deferred teardown, claim-loss handling and
         # bookkeeping — not just run_job. Do not move into the run block's finally.
+        if d is not None:
+            _notify_cron_delivery(d)
         if _scope_token is not None:
             reset_secret_scope(_scope_token)
         if _terminal_scope_token is not None:

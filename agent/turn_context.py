@@ -549,6 +549,8 @@ def _bind_turn_identity(
     )
     agent._relay_pending_turn_id = None
     agent._current_turn_id = turn_id
+    from agent.turn_input import capture_turn_input
+    agent._current_trusted_turn_input = capture_turn_input(agent, persist_user_platform_id)
     agent._current_api_request_id = ""
     # Tripwire: warn when this turn starts before the previous turn-end persist
     # (concurrent turns interleave transcript writes). Cleared in _persist_session.
@@ -751,13 +753,17 @@ def _collect_pre_llm_call_context(
     runaway plugin can't inflate every subsequent turn's prompt."""
     if getattr(agent, "_persist_disabled", False):
         return ""
+    agent._policy_turn_session_id = agent.session_id
     try:
         from hermes_cli.lifecycle import invoke_hook as _invoke_hook
+        from agent.turn_input import turn_input_for_hooks
         _pre_results = _invoke_hook(
             "pre_llm_call",
             session_id=agent.session_id,
             task_id=effective_task_id,
             turn_id=turn_id,
+            platform_message_id=getattr(agent, "_persist_user_message_platform_id", None),
+            trusted_turn_input=turn_input_for_hooks(agent),
             user_message=original_user_message,
             conversation_history=list(messages),
             is_first_turn=(not bool(conversation_history)),

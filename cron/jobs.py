@@ -1638,6 +1638,24 @@ def _normalize_reasoning_effort(value: Any) -> Optional[str]:
     return text
 
 
+def _normalize_role_pool(value):
+    """Explicit opt-in to an installed pool; never infer a role from the prompt."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value)-{'path', 'role', 'kind'}:
+        raise ValueError('role_pool requires path, role and optional kind')
+    path = value.get('path')
+    if not isinstance(path, str) or not Path(path).is_absolute():
+        raise ValueError('role_pool path must be absolute')
+    role = value.get('role')
+    if role not in ('COORDINATOR', 'A', 'B', 'C', 'TESTER'):
+        raise ValueError('role_pool role is invalid')
+    kind = value.get('kind', 'business')
+    if kind not in ('business', 'report'):
+        raise ValueError('role_pool kind must be business or report')
+    return {'path': str(Path(path).resolve()), 'role': role, 'kind': kind}
+
+
 # Normalizers for create_job (all fields) / update_job (present fields). Invalid values raise BEFORE
 # storing.
 _CREATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
@@ -1652,12 +1670,14 @@ _CREATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
     "no_agent": bool,
     "context_from": _normalize_context_from,
     "failure_deliver": _normalize_failure_deliver,
+    "role_pool": _normalize_role_pool,
 }
 _UPDATE_FIELD_NORMALIZERS: Dict[str, Callable[[Any], Any]] = {
     "workdir": lambda v: None if v in {None, "", False} else _normalize_workdir(v),
     "monitor_script": _normalize_job_optional_text,
     "monitor_url": _normalize_job_optional_text,
     "reasoning_effort": _normalize_reasoning_effort,
+    "role_pool": _normalize_role_pool,
 }
 
 
@@ -1728,6 +1748,7 @@ def create_job(
     paused: bool = False,
     paused_reason: Optional[str] = None,
     pinned: bool = False,
+    role_pool: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Create a new cron job and return the stored record.
 
@@ -1815,6 +1836,7 @@ def create_job(
         "origin": origin,  # Tracks where job was created for "origin" delivery
         "enabled_toolsets": f["enabled_toolsets"],
         "workdir": f["workdir"],
+        "role_pool": f["role_pool"],
     }
     # Optional keys are persisted only when explicitly set: an absent key falls back to global
     # config (attach/reasoning) or to ``deliver`` (failure_deliver), byte-identical to pre-feature

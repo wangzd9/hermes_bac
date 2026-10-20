@@ -15,6 +15,7 @@ from __future__ import annotations
 import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional
+import uuid
 
 logger = logging.getLogger(__name__)
 
@@ -31,14 +32,21 @@ def _parent_turn_identity() -> Dict[str, str]:
 
         turn = current_turn()
     except Exception:
-        return ident
-    if turn is None:
-        return ident
-    lease = getattr(turn, "lease", None)
-    ident["session_id"] = str(getattr(lease, "session_id", "") or "")
-    ident["platform"] = str(getattr(lease, "platform", "") or "")
-    ident["task_id"] = str(getattr(turn, "task_id", "") or "")
-    ident["turn_id"] = str(getattr(turn, "turn_id", "") or "")
+        turn = None
+    if turn is not None:
+        lease = getattr(turn, "lease", None)
+        ident["session_id"] = str(getattr(lease, "session_id", "") or "")
+        ident["platform"] = str(getattr(lease, "platform", "") or "")
+        ident["task_id"] = str(getattr(turn, "task_id", "") or "")
+        ident["turn_id"] = str(getattr(turn, "turn_id", "") or "")
+    if not ident['session_id']:
+        # Some auxiliary work runs outside a Relay turn. Only the context-local
+        # runtime is an ownership source; the compatibility process globals can
+        # belong to a different conversation/profile.
+        from agent.auxiliary_client import _RUNTIME_MAIN_CONTEXT
+        runtime = _RUNTIME_MAIN_CONTEXT.get()
+        if isinstance(runtime, dict):
+            ident['session_id'] = str(runtime.get('session_id') or '')
     return ident
 
 
@@ -55,19 +63,9 @@ def _system_prompt(messages: Any, kwargs: Dict[str, Any]) -> str:
 
 
 def _usage_summary(response: Any, *, provider: str, api_mode: str) -> Optional[Dict[str, Any]]:
-    raw_usage = getattr(response, "usage", None)
-    if response is None or not raw_usage:
-        return None
-    from dataclasses import asdict
-
-    from agent.usage_pricing import normalize_usage
-
-    cu = normalize_usage(raw_usage, provider=provider, api_mode=api_mode)
-    summary = asdict(cu)
-    summary.pop("raw_usage", None)
-    summary["prompt_tokens"] = cu.prompt_tokens
-    summary["total_tokens"] = cu.total_tokens
-    return summary
+    from agent.api_request_hooks import usage_summary_for_hook
+    raw_usage = response.get("usage") if isinstance(response, dict) else getattr(response, "usage", None)
+    return usage_summary_for_hook(raw_usage, provider=provider, api_mode=api_mode)
 
 
 def _first_choice_message(response: Any) -> Any:
@@ -102,6 +100,8 @@ class _AuxCallHooks:
         self.base.update(
             aux_task=aux_task,
             api_request_id=str(metadata.get("api_request_id") or ""),
+            physical_attempt_id=uuid.uuid4().hex,
+            attempt_started_at=self.started_at,
             retry_count=int(metadata.get("retry_count") or 0),
             api_call_count=int(metadata.get("retry_count") or 0) + 1,
             model=model,
@@ -111,6 +111,7 @@ class _AuxCallHooks:
             streaming=streaming,
             started_at=self.started_at,
             message_count=len(kwargs.get("messages") or kwargs.get("input") or []),
+            provider_dispatched=None,
         )
 
     def pre(self) -> None:
@@ -148,6 +149,9 @@ class _AuxCallHooks:
             error=None if error is None else f"{type(error).__name__}: {error}"[:2000],
             error_type=None if error is None else type(error).__name__,
         )
+        # A returned response confirms dispatch; an SDK exception may occur
+        # before network I/O, so errors remain unknown at this hook boundary.
+        payload['provider_dispatched'] = True if response is not None and error is None else None
         # A streamed response is handed back unconsumed (the MoA facade owns reassembly), so
         # there is no usage/finish_reason to report yet; ``streaming`` tells the observer why.
         if error is not None or self.streaming:
