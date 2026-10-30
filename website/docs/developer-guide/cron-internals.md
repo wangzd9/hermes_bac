@@ -184,6 +184,13 @@ never writes over the new owner. `Interrupted by shutdown before terminal
 completion.` is therefore recorded only when a real transport cancel (gateway
 drain) stops a run that still holds its claim.
 
+The in-memory stale-inflight sweep also checks the durable execution owner.
+An external worker need not have a thread-pool Future in the gateway: a live
+or unverifiable nonterminal PID/start identity protects its claim regardless
+of age. If the execution ledger cannot be read, age-based release is deferred.
+An owner proved gone or a matching terminal execution can still be recovered;
+the sweep must not clear a healthy worker's fire claim at the 30-minute floor.
+
 ### Gateway Integration
 
 In gateway mode, the cron **trigger** (the part that decides *when* a due job

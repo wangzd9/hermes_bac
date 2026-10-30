@@ -31,6 +31,7 @@ import pytest
 from gateway import delivery_ledger as dl
 from gateway.config import Platform, PlatformConfig
 from gateway.platforms.base import BasePlatformAdapter, SendResult
+from gateway.session import SessionSource
 
 SESSION_KEY = "agent:main:telegram:dm:5230977008"
 TOPIC_SESSION_KEY = "agent:main:telegram:group:-1001:topic:7"
@@ -60,8 +61,8 @@ def _rows():
 
 
 def _source(*, chat_id=CHAT, thread_id=None, chat_type="dm"):
-    return SimpleNamespace(platform=Platform.TELEGRAM, chat_id=chat_id, thread_id=thread_id,
-                           chat_type=chat_type)
+    return SessionSource(platform=Platform.TELEGRAM, chat_id=chat_id, thread_id=thread_id,
+                         chat_type=chat_type)
 
 
 def _telegram_adapter(send_result=None):
@@ -89,7 +90,10 @@ def _plain_adapter():
 def _runner():
     from gateway.run import GatewayRunner
 
-    return object.__new__(GatewayRunner)
+    runner = object.__new__(GatewayRunner)
+    runner._is_user_authorized_for_source = lambda source: True
+    runner._hm_pre_gateway_dispatch_hook = AsyncMock(side_effect=lambda event, source: event)
+    return runner
 
 
 async def _deliver(adapter, *, session_key=SESSION_KEY, stream_consumer=None, metadata=None,

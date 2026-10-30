@@ -20,6 +20,10 @@ Hardening invariants — each guards a real failure; don't weaken without answer
   session is hard-interrupted so it cannot monopolise the scheduler, while a long-but-active job
   is never cut off. Attached scripts (pre-run or `no_agent`) are bounded separately by the script
   timeout (`_DEFAULT_SCRIPT_TIMEOUT`, 3600s).
+- A live or unverified execution owner keeps its claimed/running row regardless of wall-clock
+  age. The derived age bound emits a warning only; it never permits another worker alongside
+  the original. Recovery requires a proven dead/reused process identity. A live fire claim
+  also prevents pending-slot restoration, avoiding a failed claim attempt on every tick.
 - Catch-up window = half the period, clamped to 120s–2h; 120s grace for missed one-shots.
 - Every recurring occurrence is accounted for: `tick()` advances `next_run_at` BEFORE dispatch
   (at-most-once across a mid-run crash) and stamps `pending_slot` in the same save; a scan that

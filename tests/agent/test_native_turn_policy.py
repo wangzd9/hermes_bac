@@ -173,6 +173,8 @@ def test_future_turn_activation_preserves_existing_function_frames(monkeypatch):
     old_pending_slot = occurrences.unclaimed_pending_slot
     old_request_builder = turn_api_request.build_api_request
     old_turn_reader = relay_runtime.RelaySessionCoordinator.turn_state
+    old_sweep = scheduler.sweep_stale_inflight
+    old_running_lock = scheduler._running_lock
     assert scheduler.recover_interrupted_executions is old_recovery
     monkeypatch.setattr(plugins, "VALID_HOOKS", set(plugins.VALID_HOOKS) - {"on_turn_end"})
     existing_frame = turn_context._bind_turn_identity
@@ -191,5 +193,7 @@ def test_future_turn_activation_preserves_existing_function_frames(monkeypatch):
     assert occurrences.unclaimed_pending_slot is not old_pending_slot
     assert turn_api_request.build_api_request is not old_request_builder
     assert relay_runtime.RelaySessionCoordinator.turn_state is not old_turn_reader
+    assert scheduler.sweep_stale_inflight is not old_sweep
+    assert scheduler._running_lock is old_running_lock
     assert next(running) == "existing frame retained"
     assert "on_turn_end" in plugins.VALID_HOOKS

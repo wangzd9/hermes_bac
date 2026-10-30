@@ -15,11 +15,15 @@ import threading
 
 _LOCK = threading.Lock()
 _TARGETS = {
+    "tools/tool_search.py": ("is_deferrable_tool_name",),
+    # New registrations need the current slotted metadata layout. Existing
+    # entries keep their identity and are read with compatible defaults.
+    "tools/registry.py": ("ToolEntry", "ToolRegistry.register"),
     "gateway/native_turn_input.py": ("native_primary_input", "bind_native_primary_input",
                                       "current_native_primary_input", "clear_native_primary_input"),
     "agent/turn_input.py": ("capture_turn_input", "turn_input_for_hooks"),
     "gateway/session_context.py": ("get_bound_session_env", "reset_session_vars", "clear_session_vars"),
-    "hermes_cli/plugins.py": ("_get_pre_tool_call_directive_details",),
+    "hermes_cli/plugins.py": ("_get_pre_tool_call_directive_details", "PluginContext.register_tool"),
     "agent/tool_executor.py": ("_pre_tool_block",),
     "agent/agent_runtime_helpers.py": ("_pre_tool_block_message",),
     "model_tools.py": ("_pre_dispatch_guards", "_execute_tool"),
@@ -40,6 +44,7 @@ _TARGETS = {
                                "RelaySessionCoordinator.turn_state",
                                "RelaySessionCoordinator._unregister_active_turn"),
     "cron/executions.py": ("_owner_is_live", "_warn_live_owner_once", "recover_interrupted_executions"),
+    "cron/scheduler.py": ("_latest_executions_for_releasable_claims", "sweep_stale_inflight", "_record_stale_release", "_construct_cron_agent"),
     "cron/occurrences.py": ("unclaimed_pending_slot",),
     "cron/role_reporting_policy.py": ("is_role_job", "suppress_role_delivery"),
     "cron/scheduler_delivery.py": ("_deliver_result",),
@@ -67,16 +72,18 @@ def activate_native_turn_policy():
     with _LOCK:
         modules = list({id(module): module for module in sys.modules.values() if module is not None}.values())
         replacements, hashes = [], {}
+        loaded_by_path = {}
+        target_names = {Path(relative).name for relative in _TARGETS}
+        for module in modules:
+            path = getattr(module, "__file__", None)
+            if path and Path(path).name in target_names:
+                loaded_by_path.setdefault(Path(path).resolve(), []).append(module)
         for relative, targets in _TARGETS.items():
             source = root / relative
             raw = source.read_bytes()
             hashes[relative] = hashlib.sha256(raw).hexdigest()
             tree = ast.parse(raw, filename=str(source))
-            loaded = []
-            for module in modules:
-                path = getattr(module, "__file__", None)
-                if path and Path(path).resolve() == source:
-                    loaded.append(module)
+            loaded = loaded_by_path.get(source, [])
             # Modules not imported yet will read the new disk code naturally.
             for module in loaded:
                 for dotted in targets:
@@ -95,16 +102,19 @@ def activate_native_turn_policy():
                         new.__qualname__ = old.__qualname__
                     replacements.append((owner, name, old, new))
         # Compile/validate every replacement before changing a single live binding.
+        aliases = {}
         for owner, name, old, new in replacements:
             setattr(owner, name, new)
             if old is not None and not isinstance(owner, type):
                 # Existing from-import aliases must point to the same updated seam.
-                for module in modules:
-                    namespace = getattr(module, "__dict__", None)
-                    if isinstance(namespace, dict):
-                        for alias, value in list(namespace.items()):
-                            if value is old:
-                                namespace[alias] = new
+                aliases[id(old)] = (old, new)
+        for module in modules:
+            namespace = getattr(module, "__dict__", None)
+            if isinstance(namespace, dict):
+                for alias, value in list(namespace.items()):
+                    replacement = aliases.get(id(value))
+                    if replacement and value is replacement[0]:
+                        namespace[alias] = replacement[1]
         from hermes_cli import plugins, plugins_dispatch
         plugins.VALID_HOOKS.add("on_turn_end")
         plugins_dispatch._HOOK_TIMEOUT_BOUNDED_HOOKS.add("on_turn_end")

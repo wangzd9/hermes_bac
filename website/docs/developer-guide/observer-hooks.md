@@ -89,6 +89,16 @@ particular, `api_request_id` is an opaque correlation value.
 
 ## Event Families
 
+### Scheduler Observation
+
+`on_scheduler_tick(home: Path, **kwargs)` fires after the profile cron tick lock
+is acquired and before ESTOP or dispatch-pause checks, including ticks with no
+due job. A competing lock owner suppresses the tick and its callback. The
+return is ignored and callback errors use the normal observer isolation. Keep
+callbacks bounded and coalesce repeated samples in the plugin; the hook gives
+no model, transport handle or permission to dispatch work. `home` is the
+scheduler profile's local path, so callbacks must reject a different profile.
+
 ### Session Lifecycle
 
 Session hooks describe conversation boundaries and resets:
@@ -99,6 +109,7 @@ Session hooks describe conversation boundaries and resets:
 | `on_session_end` | A `run_conversation` call ends, including interrupted or incomplete turns. |
 | `on_session_finalize` | CLI or gateway tears down an active session identity. |
 | `on_session_reset` | CLI or gateway moves from an old session identity to a new one. |
+| `on_turn_end` | The native turn facade exits, including lease denial, preflight failure and exceptions. |
 
 Common fields include `session_id`, `completed`, `interrupted`, `reason`,
 `old_session_id`, and `new_session_id` where available.
@@ -119,6 +130,25 @@ These hooks frame the user turn, not individual provider API attempts:
 Common `pre_llm_call` fields include `session_id`, `turn_id`,
 `user_message`, `conversation_history`, `is_first_turn`, `model`, `platform`,
 and `sender_id`.
+
+`pre_llm_call` and `pre_tool_call` also carry `platform_message_id` and
+`trusted_turn_input`. The latter contains `schema_version`, `platform`, `chat_id`,
+`user_id`, `message_id`, `session_kind` (`gateway`, `cron`, or `unknown`) and
+`trusted_gateway`. These fields come from the current native platform id and
+task-local routing bindings and the current native ingress receipt, without
+environment fallback or prompt parsing.
+They identify the current input; they do not authorize a sender. Policy plugins
+must perform their own admission check and bind authority to the exact `turn_id`.
+
+`pre_gateway_dispatch` receives an optional `native_primary_input` receipt of
+Feishu text/post authored content before attachment text is appended. It contains
+the source identities, `primary_text`, `is_bot`, and `message_ids`. The receipt is
+absent for merged batches, synthetic inputs, unsupported input types, or identity
+conflicts. Quotes, attachments, and enriched `user_message` are not grant evidence.
+
+`on_turn_end` carries `session_id`, `initial_session_id`, `final_session_id`,
+`turn_id`, `platform_message_id`, and `trusted_turn_input`. Its return is ignored;
+use it to discard exact-turn policy state, without changing unrelated owners.
 
 Common `post_llm_call` fields include `session_id`, `turn_id`,
 `user_message`, `assistant_response`, `conversation_history`, `model`, and

@@ -89,6 +89,7 @@ def _make_runner(adapter):
     )
     runner._model = "openai/gpt-4.1-mini"
     runner._base_url = None
+    runner._is_user_authorized_for_source = lambda source: True
     runner._decide_image_input_mode = lambda **_kw: "native"
     return runner
 

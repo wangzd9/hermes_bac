@@ -885,7 +885,7 @@ def _record_forced_release(job_id: str, name: str, age_seconds: float, allowance
         logger.debug("Could not append forced-release record: %s", e)
 
 
-def _latest_executions_for_releasable_claims() -> dict:
+def _latest_executions_for_releasable_claims() -> Optional[dict]:
     """Latest durable execution per releasable-looking claim (missing/pending/done future), one
     indexed query so the healthy path pays no DB work. Snapshot under _running_lock — iterating
     the set while try_register/release mutate it raises RuntimeError.
@@ -908,7 +908,9 @@ def _latest_executions_for_releasable_claims() -> dict:
         from cron.executions import latest_executions as _latest_execs
         return _latest_execs(candidates)
     except Exception:
-        return {}
+        # An unreadable execution ledger cannot establish that a native worker
+        # has stopped. The caller must retain claims until evidence is readable.
+        return None
 
 
 def _row_belongs_to_claim(row: dict, claim_started: float) -> bool:
@@ -956,7 +958,9 @@ def _record_stale_release(job: dict, job_id: str, age: float, allowance: float, 
             job_id, False,
             f"Stale in-flight claim force-released after {age / 60:.1f}m "
             f"(allowance {allowance / 60:.1f}m); previous run never released "
-            f"the scheduler in-flight guard")
+            f"the scheduler in-flight guard",
+            **({'expected_fire_owner':job['fire_claim']['by']}
+               if isinstance(job.get('fire_claim'),dict) and job['fire_claim'].get('by') else {}))
     except Exception as e:
         logger.warning("Could not record forced release for job %s: %s", job_id, e)
 
@@ -978,6 +982,18 @@ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
     from cron.executions import _TERMINAL_STATES as _terminal_states
 
     _latest = _latest_executions_for_releasable_claims()
+    if _latest is None:
+        return []
+    # External workers have no executor Future in this process. Age and a
+    # missing Future are never proof that their durable owner has stopped.
+    # Probe outside the scheduler lock; unknown identity is protected as live.
+    from cron.executions import _owner_is_live
+    protected_owners = set()
+    for job_id, row in _latest.items():
+        if row.get('status') not in _terminal_states:
+            pid = row.get('pid')
+            if not isinstance(pid, int) or pid <= 0 or _owner_is_live(pid, row.get('process_started_at')):
+                protected_owners.add(job_id)
     _local_home = hermes_home_key(_get_hermes_home())
     # Compute intervals OUTSIDE _running_lock so croniter doesn't block try_register/release.
     _intervals = {jid: _job_interval_minutes(j) for jid, j in by_id.items()}
@@ -1005,6 +1021,8 @@ def sweep_stale_inflight(due_jobs: Optional[list] = None) -> list:
             # inside its age allowance. Row must be this claim's, else a recurring job's previous
             # run would double-dispatch a fresh claim.
             latest = _latest.get(job_id)
+            if job_id in protected_owners:
+                continue
             if (
                 latest is not None
                 and latest.get("status") in _terminal_states
@@ -2379,6 +2397,9 @@ def _resolve_cron_agent_setup(job: dict, job_id: str, job_name: str, jc) -> _Cro
 def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup, *, workdir, session_id, session_db):
     runtime = setup.runtime
     pr = _cfg.get("provider_routing") or {}
+    scope = job.get('_role_pool_scope') or {}
+    session_limit = (scope.get('session_policy') or {}).get('request_limit') if scope.get('kind') == 'business' else None
+    max_iterations = min(setup.max_iterations, session_limit) if session_limit else setup.max_iterations
     return AIAgent(
         model=setup.model,
         api_key=runtime.get("api_key"),
@@ -2389,7 +2410,7 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         request_overrides=runtime.get("request_overrides"),
         acp_command=runtime.get("command"),
         acp_args=runtime.get("args"),
-        max_iterations=setup.max_iterations,
+        max_iterations=max_iterations,
         reasoning_config=setup.reasoning_config,
         prefill_messages=setup.prefill_messages,
         fallback_model=setup.fallback_model,
