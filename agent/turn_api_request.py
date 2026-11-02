@@ -79,6 +79,8 @@ def _fire_pre_api_request_hook(
                 api_call_count=api_call_count,
                 retry_count=retry_count,
                 request_messages=list(request_messages) if isinstance(request_messages, list) else [],
+                request_tools=list(api_kwargs.get("tools") or []) if isinstance(api_kwargs.get("tools", []), list) else None,
+                request_tools_source="native_pre_api_request_api_kwargs",
                 system_prompt=_system_prompt_for_hooks(api_kwargs, request_messages),
                 message_count=len(api_messages),
                 tool_count=len(agent.tools or []),
