@@ -2197,6 +2197,9 @@ def _prepare_job_prompt(
     # (#96290).
     prerun_script = None
     script_path = job.get("script")
+    if job.get('_script_success_required') and not script_path:
+        error = 'CRON_REQUIRED_SCRIPT_MISSING'
+        return (False, f'# Cron Job: {job_name}\n\nRequired input script is missing; agent skipped.\n', '', error), None
     if script_path:
         prerun_script = _run_job_script_with_claim_heartbeat(
             job,
@@ -2205,6 +2208,12 @@ def _prepare_job_prompt(
             cancel_event=cancel_event,
         )
         _ran_ok, _script_output = prerun_script
+        if not _ran_ok and job.get('_script_success_required'):
+            # A consumer that requires this input cannot recover by running
+            # an agent against an error string. Keep native failure/delivery
+            # handling, without constructing a model or opening SessionDB.
+            error = 'CRON_REQUIRED_SCRIPT_FAILED'
+            return (False, f'# Cron Job: {job_name}\n\nRequired input script failed; agent skipped.\n\n{_script_output}\n', '', error), None
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info("Job '%s' (ID: %s): wakeAgent=false, skipping agent run", job_name, job_id)
             silent_doc = (
@@ -2400,6 +2409,9 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
     scope = job.get('_role_pool_scope') or {}
     session_limit = (scope.get('session_policy') or {}).get('request_limit') if scope.get('kind') == 'business' else None
     max_iterations = min(setup.max_iterations, session_limit) if session_limit else setup.max_iterations
+    analysis_only = job.get('_analysis_only') is True
+    if analysis_only:
+        max_iterations = 1
     return AIAgent(
         model=setup.model,
         api_key=runtime.get("api_key"),
@@ -2420,13 +2432,13 @@ def _construct_cron_agent(AIAgent, job: dict, _cfg: dict, setup: _CronAgentSetup
         providers_order=pr.get("order"),
         provider_sort=pr.get("sort"),
         openrouter_min_coding_score=(_cfg.get("openrouter") or {}).get("min_coding_score"),
-        enabled_toolsets=_resolve_cron_enabled_toolsets(job, _cfg),
+        enabled_toolsets=[] if analysis_only else _resolve_cron_enabled_toolsets(job, _cfg),
         disabled_toolsets=_resolve_cron_disabled_toolsets(_cfg),
         quiet_mode=True,
         # Project context files only with a configured workdir; SOUL.md always.
-        skip_context_files=not bool(workdir),
-        load_soul_identity=True,
-        skip_memory=False,
+        skip_context_files=analysis_only or not bool(workdir),
+        load_soul_identity=not analysis_only,
+        skip_memory=analysis_only,
         skip_background_review=True,  # Cron has no human-in-the-loop need for skill/memory review forks (~30K tok/event)
         platform="cron",
         session_id=session_id,

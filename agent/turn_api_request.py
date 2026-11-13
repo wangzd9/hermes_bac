@@ -57,6 +57,25 @@ def _fire_pre_api_request_hook(
                 request_messages = api_kwargs.get("input")
             if not isinstance(request_messages, list):
                 request_messages = api_messages
+            context_pressure = None
+            context_basis = "unavailable"
+            try:
+                from agent.turn_context import _preflight_request_tokens
+                current_route = (agent.provider, agent.model, agent.api_mode, agent.base_url)
+                anchor_route = getattr(agent, "_session_capacity_last_route", None)
+                if getattr(agent, "_usage_anchor", None) and anchor_route != current_route:
+                    from agent.conversation_loop import _midturn_request_pressure_tokens
+                    context_pressure = _midturn_request_pressure_tokens(
+                        agent, api_messages, _system_prompt_for_hooks(api_kwargs, request_messages) or "", approx_tokens)
+                    context_basis = "native_route_changed_or_unverified_request_estimate"
+                else:
+                    context_pressure = _preflight_request_tokens(
+                        agent, messages, _system_prompt_for_hooks(api_kwargs, request_messages) or "")
+                    context_basis = ("provider_usage_anchor_plus_delta" if getattr(agent, "_request_pressure_anchored", False)
+                                     else "native_route_request_estimate")
+                agent._session_capacity_last_route = current_route
+            except Exception:
+                logger.debug("Full request context observation unavailable", exc_info=True)
             # Shallow copies: plugins may retain the lists; deepcopy is costly.
             # ``request_messages``/``conversation_history`` are raw langfuse passthroughs.
             # Anthropic (``system``) and Responses/Codex (``instructions``) move the system
@@ -85,6 +104,11 @@ def _fire_pre_api_request_hook(
                 message_count=len(api_messages),
                 tool_count=len(agent.tools or []),
                 approx_input_tokens=approx_tokens,
+                context_pressure_tokens=context_pressure,
+                context_pressure_basis=context_basis,
+                context_window_tokens=getattr(getattr(agent, "context_compressor", None), "context_length", None),
+                context_max_output_tokens=api_kwargs.get("max_output_tokens", api_kwargs.get(
+                    "max_completion_tokens", api_kwargs.get("max_tokens", agent.max_tokens))),
                 request_char_count=total_chars,
                 max_tokens=agent.max_tokens,
                 started_at=api_start_time,
