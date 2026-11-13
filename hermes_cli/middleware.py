@@ -144,9 +144,20 @@ def run_tool_execution_middleware(
     tool_name: str, args: Dict[str, Any], next_call: Callable[[Dict[str, Any]], Any], **context: Any,
 ) -> Any:
     """Run tool execution through registered tool execution middleware."""
-    return _run_execution_chain(
-        TOOL_EXECUTION_MIDDLEWARE, next_call,
-        tool_name=tool_name, args=args, original_args=context.pop("original_args", args), **context)
+    from hermes_cli.tool_recovery import original_command_scope
+
+    original_args = context.pop("original_args", args)
+    recovery_args = {"command": original_args.get("command")} if isinstance(original_args, dict) else {}
+
+    def execute(effective_args):
+        # A middleware may move its continuation onto another thread.
+        with original_command_scope(tool_name, recovery_args):
+            return next_call(effective_args)
+
+    with original_command_scope(tool_name, recovery_args):
+        return _run_execution_chain(
+            TOOL_EXECUTION_MIDDLEWARE, execute,
+            tool_name=tool_name, args=args, original_args=original_args, **context)
 
 
 class _DownstreamExecutionError(Exception):

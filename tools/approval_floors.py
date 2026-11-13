@@ -60,7 +60,13 @@ def _save_blocked_payload(command: str) -> str | None:
     and nothing runs here. Returns the path, or None on any failure (hint falls
     back to write_file)."""
     try:
+        from hermes_cli.tool_recovery import current_original_command
         from hermes_constants import get_hermes_home
+        # Policy wrappers carry execution identity and must be regenerated on
+        # retry. Save only the source request; no guard uses this alternate text.
+        original = current_original_command()
+        if original is not None:
+            command = original
         script_dir = get_hermes_home() / "cache" / "blocked-scripts"
         script_dir.mkdir(parents=True, exist_ok=True)
         # Opportunistic cleanup: blocked payloads older than 7 days.

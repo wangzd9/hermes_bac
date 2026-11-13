@@ -626,7 +626,7 @@ class PluginLoaderMixin:
     ) -> types.ModuleType:
         """Import a directory plugin as ``hermes_plugins.<slug>`` (slug from ``manifest.key`` so
         ``image_gen/openai`` cannot collide with ``tts/openai``)."""
-        plugin_dir = Path(manifest.path)  # type: ignore[arg-type]
+        plugin_dir = Path(manifest.path).resolve()  # type: ignore[arg-type]
         init_file = plugin_dir / "__init__.py"
         if not init_file.exists():
             raise FileNotFoundError(f"No __init__.py in {plugin_dir}")

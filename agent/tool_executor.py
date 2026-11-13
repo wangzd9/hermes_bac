@@ -755,16 +755,20 @@ def _run_agent_tool_execution_middleware(
             state.dispatched = True
             state.blocked = False
             state.args = final_args
-        return _dispatch_authorized_once(
-            agent,
-            state,
-            _ToolCallRef(function_name, final_args, effective_task_id, tool_call_id, trace),
-            execute=execute,
-            scope_block=scope_block,
-            display_index=display_index,
-            begin_execution=begin_execution,
-            authorization_gate=authorization_gate,
-        )
+        from hermes_cli.tool_recovery import original_command_scope
+        # Prepared approvals re-enter an earlier captured Context. Bind at the
+        # actual dispatch boundary as well, after that context switch.
+        with original_command_scope(function_name, function_args):
+            return _dispatch_authorized_once(
+                agent,
+                state,
+                _ToolCallRef(function_name, final_args, effective_task_id, tool_call_id, trace),
+                execute=execute,
+                scope_block=scope_block,
+                display_index=display_index,
+                begin_execution=begin_execution,
+                authorization_gate=authorization_gate,
+            )
 
     from agent.terminal_approval_batch import bind_prepared_dispatch
     _authorized_dispatch = bind_prepared_dispatch(_authorized_dispatch)

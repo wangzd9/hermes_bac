@@ -161,6 +161,8 @@ def test_future_turn_activation_preserves_existing_function_frames(monkeypatch):
     from cron import executions, occurrences, scheduler
     from agent import relay_runtime, turn_api_request
     from hermes_cli import plugins
+    from hermes_cli import middleware, tool_recovery
+    from tools import approval_floors
 
     def legacy_binding():
         yield "existing frame started"
@@ -180,7 +182,16 @@ def test_future_turn_activation_preserves_existing_function_frames(monkeypatch):
     existing_frame = turn_context._bind_turn_identity
     running = existing_frame()
     assert next(running) == "existing frame started"
-    result = activate_native_turn_policy()
+    old_middleware = middleware.run_tool_execution_middleware
+    old_saver = approval_floors._save_blocked_payload
+    original_context = tool_recovery._original_command
+    with tool_recovery.original_command_scope("terminal", {"command": "printf in-flight"}):
+        result = activate_native_turn_policy()
+        assert tool_recovery._original_command is original_context
+        assert tool_recovery.current_original_command() == "printf in-flight"
+    assert tool_recovery.current_original_command() is None
+    assert middleware.run_tool_execution_middleware is not old_middleware
+    assert approval_floors._save_blocked_payload is not old_saver
     assert result["state"] == "ACTIVATED"
     assert result["mode"] == "future_calls_only"
     assert result["rebound"] > 0

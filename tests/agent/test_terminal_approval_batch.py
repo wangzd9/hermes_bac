@@ -94,6 +94,8 @@ def test_desktop_publishes_final_commands_before_wait_and_runs_in_order(tmp_path
     def pre_hook(name, args, **kwargs):
         if name != "terminal":
             return None, args
+        from hermes_cli.tool_recovery import current_original_command
+        assert current_original_command() == args["command"]
         policy.append(args["command"])
         return None, {**args, "command": commands[args["command"]]}
 

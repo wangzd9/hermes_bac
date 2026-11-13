@@ -16,6 +16,14 @@ import threading
 _LOCK = threading.Lock()
 _TARGETS = {
     "tools/tool_search.py": ("is_deferrable_tool_name",),
+    "tools/mcp_tool_agent.py": ("_merge_preserving_prefix",),
+    "agent/auxiliary_task_config.py": (),
+    "agent/context_compressor_prompt_rules.py": (),
+    "agent/auxiliary_client.py": ("_get_auxiliary_task_config", "_prepare_aux_request"),
+    "agent/context_compressor_summary.py": ("SummaryDispatchMixin._apply_summary_route",),
+    "agent/context_compressor.py": ("ContextCompressor._call_summary_llm", "ContextCompressor._build_summary_prompt"),
+    "agent/micro_compaction.py": ("MicroCompactionMixin._micro_summarize_one",),
+
     # New registrations need the current slotted metadata layout. Existing
     # entries keep their identity and are read with compatible defaults.
     "tools/registry.py": ("ToolEntry", "ToolRegistry.register"),
@@ -24,9 +32,13 @@ _TARGETS = {
     "agent/turn_input.py": ("capture_turn_input", "turn_input_for_hooks"),
     "gateway/session_context.py": ("get_bound_session_env", "reset_session_vars", "clear_session_vars"),
     "hermes_cli/plugins.py": ("_get_pre_tool_call_directive_details", "PluginContext.register_tool"),
-    "agent/tool_executor.py": ("_pre_tool_block",),
+    "hermes_cli/plugins_loader.py": ("PluginLoaderMixin._load_directory_module",),
+    "agent/tool_executor.py": ("_pre_tool_block", "_run_agent_tool_execution_middleware"),
     "agent/agent_runtime_helpers.py": ("_pre_tool_block_message",),
     "model_tools.py": ("_pre_dispatch_guards", "_execute_tool"),
+    "hermes_cli/middleware.py": ("run_tool_execution_middleware",),
+    "hermes_cli/tool_recovery.py": ("original_command_scope", "current_original_command"),
+    "tools/approval_floors.py": ("_save_blocked_payload",),
     "gateway/platforms/base.py": ("merge_pending_message_event", "BasePlatformAdapter._enqueue_text_event",
                                   "BasePlatformAdapter._queue_text_debounce"),
     "plugins/platforms/feishu/adapter.py": ("FeishuAdapter._process_inbound_message",
@@ -38,13 +50,13 @@ _TARGETS = {
     "gateway/run_turn.py": ("GatewayTurnMixin._run_agent_queued_followup",),
     "agent/turn_context.py": ("_bind_turn_identity", "_collect_pre_llm_call_context"),
     "agent/turn_facade.py": ("TurnFacadeMixin.run_conversation",),
-    "agent/turn_api_request.py": ("build_api_request",),
+    "agent/turn_api_request.py": ("build_api_request", "_fire_pre_api_request_hook"),
     "agent/relay_runtime.py": ("RelaySessionCoordinator.begin_turn",
                                "RelaySessionCoordinator._register_native_turn",
                                "RelaySessionCoordinator.turn_state",
                                "RelaySessionCoordinator._unregister_active_turn"),
     "cron/executions.py": ("_owner_is_live", "_warn_live_owner_once", "recover_interrupted_executions"),
-    "cron/scheduler.py": ("_latest_executions_for_releasable_claims", "sweep_stale_inflight", "_record_stale_release", "_construct_cron_agent"),
+    "cron/scheduler.py": ("_latest_executions_for_releasable_claims", "sweep_stale_inflight", "_record_stale_release", "_construct_cron_agent", "_prepare_job_prompt"),
     "cron/occurrences.py": ("unclaimed_pending_slot",),
     "cron/role_reporting_policy.py": ("is_role_job", "suppress_role_delivery"),
     "cron/scheduler_delivery.py": ("_deliver_result",),
@@ -68,6 +80,8 @@ def activate_native_turn_policy():
     No service restart, in-flight owner mutation, model call or module reload. A
     policy plugin should call this before registering handlers that issue grants.
     """
+    import os
+
     root = Path(__file__).resolve().parent.parent
     with _LOCK:
         modules = list({id(module): module for module in sys.modules.values() if module is not None}.values())
@@ -115,8 +129,13 @@ def activate_native_turn_policy():
                     replacement = aliases.get(id(value))
                     if replacement and value is replacement[0]:
                         namespace[alias] = replacement[1]
+        installed = [getattr(owner, name, None) is new for owner, name, old, new in replacements]
+        if not all(installed):
+            raise RuntimeError("Native policy activation binding verification failed")
         from hermes_cli import plugins, plugins_dispatch
         plugins.VALID_HOOKS.add("on_turn_end")
         plugins_dispatch._HOOK_TIMEOUT_BOUNDED_HOOKS.add("on_turn_end")
-        return {"schema_version": 1, "state": "ACTIVATED", "mode": "future_calls_only",
-                "rebound": len(replacements), "source_sha256": hashes}
+        return {"schema_version": 1, "state": "ACTIVATED", "mode": "future_calls_only", "process_id": os.getpid(),
+                "rebound": len(replacements), "source_sha256": hashes,
+                "binding_verification": {"state": "READY", "verified": len(installed)},
+                "terminal_recovery": "original_request_saved; retry_runs_normal_policy"}
