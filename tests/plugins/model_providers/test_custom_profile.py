@@ -93,6 +93,38 @@ class TestCustomReasoningWireShape:
         assert "think" not in eb
         assert tl == {"reasoning_effort": "none"}
 
+    def test_disabled_qwen_uses_vllm_chat_template_option(self, custom_profile):
+        eb, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": False},
+            model="/models/Qwen3.8-27B-FP8",
+            base_url="http://192.168.2.45:8002/v1",
+        )
+        assert eb == {"chat_template_kwargs": {"enable_thinking": False}}
+        assert tl == {"reasoning_effort": "none"}
+
+    def test_chat_completions_transport_preserves_qwen_disable_option(self, custom_profile):
+        from agent.transports.chat_completions import ChatCompletionsTransport
+
+        kwargs = ChatCompletionsTransport().build_kwargs(
+            model="Qwen3.8-27B",
+            messages=[{"role": "user", "content": "ping"}],
+            tools=None,
+            provider_profile=custom_profile,
+            reasoning_config={"enabled": False},
+            base_url="http://192.168.2.45:8002/v1",
+            provider_name="custom",
+        )
+        assert kwargs["reasoning_effort"] == "none"
+        assert kwargs["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    def test_qwen_template_option_is_not_added_when_reasoning_is_enabled(self, custom_profile):
+        _, tl = custom_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": "high"},
+            model="Qwen3.8-27B",
+            base_url="http://192.168.2.45:8002/v1",
+        )
+        assert tl == {"reasoning_effort": "high"}
+
     @pytest.mark.parametrize(
         "base_url",
         [
@@ -137,7 +169,7 @@ class TestCustomReasoningWireShape:
         """
         eb, tl = custom_profile.build_api_kwargs_extras(
             reasoning_config={"enabled": False},
-            model="qwen3",
+            model="llama3",
             base_url=base_url,
         )
         assert "think" not in eb

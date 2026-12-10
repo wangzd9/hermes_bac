@@ -126,7 +126,7 @@ def test_recovered_selection_with_newer_pending_never_starts_intermediate_owner(
     assert not (home/'runtime/role-pool-executions'/('a'*32+'.json')).exists()
 
 
-def test_scheduler_admission_failure_is_chinese_and_contains_no_untrusted_payload(tmp_path, monkeypatch):
+def test_scheduler_admission_failure_is_chinese_and_contains_no_untrusted_payload(tmp_path, monkeypatch, caplog):
     from cron import scheduler
     home, pool, _ = setup_home(tmp_path)
     monkeypatch.setenv('HERMES_HOME', str(home))
@@ -136,6 +136,7 @@ def test_scheduler_admission_failure_is_chinese_and_contains_no_untrusted_payloa
     assert result[0] is False
     assert '角色池运行范围校验失败' in result[3]
     assert 'private original user message' not in result[1]
+    assert 'ROLE_POOL_REQUIRES_EXTERNAL_WORKER' in caplog.text
 
 
 def test_legacy_mixed_assignment_restores_existing_scope_without_restricting_reports(tmp_path, monkeypatch):

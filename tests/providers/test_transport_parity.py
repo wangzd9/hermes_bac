@@ -183,3 +183,32 @@ class TestCustomOllamaParity:
         )
         assert kw.get("extra_body", {}).get("think") is None
         assert kw.get("reasoning_effort") == "none"
+
+    @pytest.mark.parametrize("profile", [None, get_provider_profile("custom")])
+    def test_chat_template_kwargs_are_sdk_extra_body(self, transport, profile):
+        kw = transport.build_kwargs(
+            model="Qwen3.8-27B-FP8",
+            messages=_simple_messages(),
+            tools=None,
+            provider_profile=profile,
+            provider_name="custom",
+            request_overrides={"chat_template_kwargs": {"enable_thinking": False}},
+        )
+        assert "chat_template_kwargs" not in kw
+        assert kw["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    def test_chat_template_kwargs_merge_with_existing_extra_body(self, transport):
+        kw = transport.build_kwargs(
+            model="Qwen3.8-27B-FP8",
+            messages=_simple_messages(),
+            tools=None,
+            provider_profile=get_provider_profile("custom"),
+            request_overrides={
+                "chat_template_kwargs": {"enable_thinking": False},
+                "extra_body": {"custom_flag": True},
+            },
+        )
+        assert kw["extra_body"] == {
+            "chat_template_kwargs": {"enable_thinking": False},
+            "custom_flag": True,
+        }

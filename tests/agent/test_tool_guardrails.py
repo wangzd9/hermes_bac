@@ -223,6 +223,29 @@ def test_identical_call_streak_halts_any_tool_when_hard_stop_enabled():
     assert halt.tool_name == "terminal" and halt.count == 5
 
 
+def test_repeated_guardrail_refusals_halt_when_repeat_count_changes():
+    controller = ToolCallGuardrailController(
+        ToolCallGuardrailConfig(hard_stop_enabled=True, no_progress_block_after=3)
+    )
+    args = {"path": "/tmp/repeated.txt"}
+
+    for count in range(1, 4):
+        result = json.dumps({
+            "error": "This call was refused without execution.",
+            "already_read": count,
+            "guardrail_refusal": True,
+        })
+        controller.after_call("read_file", args, result, failed=False)
+        controller.observe_call("read_file", args, result, failed=False)
+        if count < 3:
+            assert controller.halt_decision is None
+
+    halt = controller.halt_decision
+    assert halt is not None and halt.should_halt
+    assert halt.code == "identical_call_streak_halt"
+    assert halt.tool_name == "read_file" and halt.count == 3
+
+
 def test_identical_call_streak_never_halts_when_hard_stop_disabled_or_for_pollers():
     soft = ToolCallGuardrailController(
         ToolCallGuardrailConfig(hard_stop_enabled=False, no_progress_block_after=2)

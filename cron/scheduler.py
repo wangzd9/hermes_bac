@@ -2492,7 +2492,8 @@ def run_job(
                                  execution_id=execution_id)
     except (RolePoolUnavailable, OSError, ValueError, KeyError, TypeError) as error:
         # Pool/configuration failures never fall back to the job's old root.
-        logger.error("Job '%s': role pool admission failed (%s)", job['id'], type(error).__name__)
+        logger.error("Job '%s': role pool admission failed (%s: %.240s)",
+                     job['id'], type(error).__name__, str(error).splitlines()[0])
         message = '角色池运行范围校验失败，本轮未启动模型（'+type(error).__name__+'）。'
         return False, message+'\n', '', message
 

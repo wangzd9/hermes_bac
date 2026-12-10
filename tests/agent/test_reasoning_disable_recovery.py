@@ -153,6 +153,37 @@ def test_rejected_reasoning_level_retries_without_the_effort():
     assert any("rejects reasoning effort max" in n for n in agent.notices)
     assert not any("rejects disabling reasoning" in n for n in agent.notices)
 
+
+def test_named_custom_qwen_route_uses_vllm_thinking_switch_when_disabled():
+    from agent.chat_completion_helpers import _provider_profile_for_chat_completion
+    from agent.transports.chat_completions import ChatCompletionsTransport
+
+    agent = SimpleNamespace(
+        provider="qwen-a100",
+        model="/models/Qwen3.8-27B-FP8",
+        _custom_providers=[{"name": "qwen-a100", "provider_key": "qwen-a100"}],
+    )
+    profile = _provider_profile_for_chat_completion(agent, {"enabled": False, "effort": "none"})
+    assert profile is not None and profile.name == "custom"
+
+    kwargs = ChatCompletionsTransport().build_kwargs(
+        model=agent.model,
+        messages=[{"role": "user", "content": "ping"}],
+        tools=None,
+        provider_profile=profile,
+        reasoning_config={"enabled": False, "effort": "none"},
+        base_url="http://192.168.2.45:8002/v1",
+        provider_name=agent.provider,
+    )
+    assert kwargs["extra_body"]["chat_template_kwargs"] == {"enable_thinking": False}
+
+
+def test_unknown_qwen_provider_does_not_receive_custom_profile():
+    from agent.chat_completion_helpers import _provider_profile_for_chat_completion
+
+    agent = SimpleNamespace(provider="qwen-other", model="Qwen3.8", _custom_providers=[])
+    assert _provider_profile_for_chat_completion(agent, {"enabled": False}) is None
+
     # Control: a rejected DISABLE keeps the existing contract — the user's own enabled config
     # goes out verbatim on the retry and the notice names the disable.
     agent = _WireAgent({"enabled": True, "effort": "high"})

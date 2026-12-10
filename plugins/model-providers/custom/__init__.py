@@ -75,6 +75,11 @@ class CustomProfile(ProviderProfile):
                 top_level["reasoning_effort"] = "none"
                 if _looks_like_ollama_endpoint(ctx.get("base_url")):
                     extra_body["think"] = False
+                elif "qwen" in str(ctx.get("model") or "").lower():
+                    # Qwen served by vLLM uses the chat-template option to disable
+                    # its default-on thinking mode. reasoning_effort is not enough
+                    # to prevent long hidden reasoning on this route.
+                    extra_body["chat_template_kwargs"] = {"enable_thinking": False}
             elif effort and base_url_host_matches(str(ctx.get("base_url") or ""), "api.groq.com"):
                 # Groq's OpenAI-compatible wire accepts top-level reasoning_effort only as
                 # "none" / "default"; any graded level ("medium", "high") 400s (#75089).

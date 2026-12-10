@@ -1403,6 +1403,47 @@ def _build_codex_kwargs(agent, api_messages, tools_for_api, reasoning_config, re
 
 
 
+def _provider_profile_for_chat_completion(agent, reasoning_config):
+    """Resolve the custom profile for named Qwen routes with thinking disabled."""
+    try:
+        from providers import get_provider_profile
+
+        profile = get_provider_profile(getattr(agent, "provider", ""))
+        if profile is not None:
+            return profile
+
+        model = str(getattr(agent, "model", "") or "").lower()
+        disabled = isinstance(reasoning_config, dict) and (
+            reasoning_config.get("enabled") is False
+            or str(reasoning_config.get("effort") or "").strip().lower() == "none"
+        )
+        if "qwen" not in model or not disabled:
+            return None
+
+        provider_name = str(getattr(agent, "provider", "") or "").strip().lower()
+        if provider_name == "custom":
+            return get_provider_profile("custom")
+
+        custom_providers = getattr(agent, "_custom_providers", None)
+        if not isinstance(custom_providers, list):
+            return None
+
+        from hermes_cli.providers import custom_provider_aliases
+
+        provider_ids = {provider_name, provider_name.removeprefix("custom:")}
+        for entry in custom_providers:
+            if not isinstance(entry, dict):
+                continue
+            aliases = custom_provider_aliases(
+                str(entry.get("name") or ""), str(entry.get("provider_key") or "")
+            )
+            if provider_ids & aliases:
+                return get_provider_profile("custom")
+        return None
+    except Exception:
+        return None
+
+
 def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning_config, request_overrides, cache_scope_id):
     transport = agent._get_transport()
     tools_for_api = _alias_tool_search_bridge_for_xai(agent, transport, tools_for_api)
@@ -1425,10 +1466,7 @@ def _build_chat_completions_kwargs(agent, api_messages, tools_for_api, reasoning
     _prefs = _provider_preferences_for_agent(agent)
 
     _qwen_meta = {"sessionId": agent.session_id or "hermes", "promptId": str(uuid.uuid4())} if _is_qwen else None
-    _profile = None
-    with contextlib.suppress(Exception):
-        from providers import get_provider_profile
-        _profile = get_provider_profile(agent.provider)
+    _profile = _provider_profile_for_chat_completion(agent, reasoning_config)
 
     _ephemeral_out = _consume_ephemeral_max_output(agent)
     # Strip image parts for non-vision models on BOTH paths (registered

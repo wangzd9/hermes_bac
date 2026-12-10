@@ -433,6 +433,18 @@ def _sanitize_message(
     return out_msg if strip_keys or copied_tool_calls is not None else None
 
 
+def _move_chat_template_kwargs_to_extra_body(api_kwargs: dict[str, Any]) -> None:
+    """Keep the vLLM chat-template extension in the JSON body, not SDK kwargs."""
+    chat_template_kwargs = api_kwargs.pop("chat_template_kwargs", None)
+    if not isinstance(chat_template_kwargs, dict):
+        return
+    extra_body = api_kwargs.get("extra_body")
+    if not isinstance(extra_body, dict):
+        extra_body = {}
+    extra_body["chat_template_kwargs"] = chat_template_kwargs
+    api_kwargs["extra_body"] = extra_body
+
+
 class ChatCompletionsTransport(ProviderTransport):
     """Transport for api_mode='chat_completions'."""
 
@@ -544,6 +556,7 @@ class ChatCompletionsTransport(ProviderTransport):
             api_kwargs["extra_body"] = extra_body
         if params.get("request_overrides"):
             api_kwargs.update(params["request_overrides"])
+        _move_chat_template_kwargs_to_extra_body(api_kwargs)
         return _finish_kwargs(
             api_kwargs, sanitized, params,
             supports_prompt_cache_key=bool(params.get("supports_prompt_cache_key")) or _is_openai_api_base_url(base_url),
@@ -594,9 +607,11 @@ class ChatCompletionsTransport(ProviderTransport):
                 extra_body = {k: v for k, v in extra_body.items() if k in ("thinking_config", "thinkingConfig")}
             if extra_body:
                 api_kwargs["extra_body"] = extra_body
+        _move_chat_template_kwargs_to_extra_body(api_kwargs)
         return _finish_kwargs(
             api_kwargs, sanitized, params, supports_prompt_cache_key=bool(getattr(profile, "supports_prompt_cache_key", False)),
         )
+
 
     def normalize_response(self, response: Any, **kwargs) -> NormalizedResponse:
         """Normalize an OpenAI ChatCompletion.

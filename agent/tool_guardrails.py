@@ -601,6 +601,10 @@ def _coerce_args(args: Mapping[str, Any] | None) -> Mapping[str, Any]:
 
 
 def _result_hash(result: str | None) -> str:
+    if is_guardrail_refusal(result):
+        # Refusal details can include a changing repeat count. The refusal still
+        # means this exact call made no progress, so count it as the same result.
+        return _sha256("guardrail_refusal")
     parsed = safe_json_loads(result or "")
     return _sha256(_canonical_json(parsed) if parsed is not None else (result or ""))
 
